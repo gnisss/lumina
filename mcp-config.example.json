@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "lumina": {
+      "command": "/Applications/Lumina.app/Contents/MacOS/lumina-server",
+      "args": [
+        "--mcp",
+        "--library",
+        "/path/to/lumina-library",
+        "--cache-dir",
+        "/path/to/lumina-cache"
+      ],
+      "env": {}
+    }
+  }
+}

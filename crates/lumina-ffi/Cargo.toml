@@ -1,0 +1,19 @@
+[package]
+name = "lumina-ffi"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+name = "lumina_ffi"
+
+[dependencies]
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uniffi.workspace = true
+lumina-core = { path = "../lumina-core" }
+lumina-media = { path = "../lumina-media" }
+lumina-agent = { path = "../lumina-agent" }

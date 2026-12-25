@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "Lumina 灵感采集器",
+  "version": "0.2.3",
+  "description": "一键采集 Pinterest、X（Twitter）及任意网站的最高分辨率原图与视频素材到本地 Lumina 灵感库",
+  "permissions": [
+    "contextMenus",
+    "storage",
+    "activeTab",
+    "scripting",
+    "webNavigation"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "src/background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Lumina 灵感采集器",
+    "default_popup": "popup/popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "all_frames": true,
+      "js": ["src/media_candidates.js", "src/site_adapters.js", "src/content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

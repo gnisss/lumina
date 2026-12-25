@@ -1,0 +1,46 @@
+# Local Lumina libraries and user data
+/canvas/
+收集/
+缓存/
+library/
+**/.lumina/
+**/folders.json
+
+# Build outputs and packaged applications
+/.build/
+target/
+dist/
+macos/.build/
+DerivedData/
+*.app/
+*.dmg
+
+# macOS and editor files
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.idea/
+.vscode/
+
+# Logs and local runtime state
+*.log
+*.sqlite
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.pid
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+secrets/
+
+# Swift Package Manager and Rust local artifacts
+.swiftpm/
+Package.resolved
+Cargo.toml.orig
