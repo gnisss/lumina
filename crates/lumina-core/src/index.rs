@@ -49,6 +49,7 @@ impl LibraryIndex {
                 DROP TABLE IF EXISTS asset_tags;
                 DROP TABLE IF EXISTS asset_folders;
                 DROP TABLE IF EXISTS assets;
+                DROP TABLE IF EXISTS mcp_checkpoint;
                 "#,
             )?;
         }
@@ -162,6 +163,43 @@ impl LibraryIndex {
         Ok(text.map(|s| serde_json::from_str(&s)).transpose()?)
     }
 
+    pub fn has_asset(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM assets WHERE id=?1)")?
+            .query_row([id], |row| row.get(0))?)
+    }
+
+    pub(crate) fn checkpoint(&self) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS mcp_checkpoint (
+            slot INTEGER PRIMARY KEY, data TEXT NOT NULL, row_count INTEGER NOT NULL)",
+        )?;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT data FROM mcp_checkpoint
+            WHERE slot=1 AND row_count=(SELECT COUNT(*) FROM assets)",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn set_checkpoint(&self, data: Option<&str>) -> Result<()> {
+        if let Some(data) = data {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO mcp_checkpoint
+                VALUES(1, ?1, (SELECT COUNT(*) FROM assets))",
+                [data],
+            )?;
+        } else {
+            self.conn.execute("DELETE FROM mcp_checkpoint", [])?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn hash_matches(&self, hash: &str) -> Result<Vec<AssetMetadata>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT metadata_json FROM assets WHERE json_extract(metadata_json,'$.content_hash') IN (?1, '')")?;
@@ -213,6 +251,21 @@ impl LibraryIndex {
         )
     }
 
+    pub fn tag_page(
+        &self,
+        query: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<(String, usize)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT tag, COUNT(*) AS n FROM asset_tags WHERE ?1='' OR instr(lower(tag),lower(?1)) > 0
+             GROUP BY tag ORDER BY n DESC, tag LIMIT ?2 OFFSET ?3")?;
+        let rows = stmt.query_map(params![query, limit, offset], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn frequent_tags(&self, limit: u32) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT tag FROM asset_tags WHERE length(tag) BETWEEN 1 AND 24
@@ -254,6 +307,21 @@ impl LibraryIndex {
     }
 
     pub fn query(&self, filter: &SearchFilter) -> Result<Vec<AssetMetadata>> {
+        self.query_rows(filter, false, |_, meta| {
+            meta.context("missing asset metadata")
+        })
+    }
+
+    pub fn query_ids(&self, filter: &SearchFilter) -> Result<Vec<String>> {
+        self.query_rows(filter, true, |text, meta| Ok(meta.map_or(text, |m| m.id)))
+    }
+
+    fn query_rows<T>(
+        &self,
+        filter: &SearchFilter,
+        ids_only: bool,
+        project: impl Fn(String, Option<AssetMetadata>) -> Result<T>,
+    ) -> Result<Vec<T>> {
         let mut clauses: Vec<String> = Vec::new();
         let mut args: Vec<SqlValue> = Vec::new();
 
@@ -317,7 +385,12 @@ impl LibraryIndex {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let mut sql = String::from("SELECT metadata_json FROM assets");
+        let fast_ids = ids_only && color.is_none();
+        let mut sql = String::from(if fast_ids {
+            "SELECT id FROM assets"
+        } else {
+            "SELECT metadata_json FROM assets"
+        });
         if !clauses.is_empty() {
             sql.push_str(" WHERE ");
             sql.push_str(&clauses.join(" AND "));
@@ -336,7 +409,12 @@ impl LibraryIndex {
         let mut results = Vec::new();
         let mut skipped = 0usize;
         for row in rows {
-            let meta: AssetMetadata = serde_json::from_str(&row?)?;
+            let text = row?;
+            if fast_ids {
+                results.push(project(text, None)?);
+                continue;
+            }
+            let meta: AssetMetadata = serde_json::from_str(&text)?;
             if let Some(target) = color {
                 let min_ratio = filter.min_color_ratio.unwrap_or(DEFAULT_MIN_COLOR_RATIO);
                 if !matches_color(&meta, target, min_ratio) {
@@ -347,7 +425,7 @@ impl LibraryIndex {
                     continue;
                 }
             }
-            results.push(meta);
+            results.push(project(text, Some(meta))?);
             if results.len() >= limit {
                 break;
             }

@@ -16,7 +16,7 @@ struct CollectorPackage: Sendable {
         let invalid = ConnectionFailure("请选择完整的 Lumina 采集器目录，包含 manifest.json、popup 和 src。")
         let layout = ["": ["manifest.json", "src", "popup"],
                       "popup": ["popup.css", "popup.html", "popup.js"],
-                      "src": ["background.js", "content.js", "media_candidates.js", "site_adapters.js", "x_media.js"]]
+                      "src": ["background.js", "content.js", "media_candidates.js", "site_adapters.js", "post_media.js", "x_media.js"]]
         var hash = SHA256()
         for (folder, files) in layout.sorted(by: { $0.key < $1.key }) {
             let url = folder.isEmpty ? directory : directory.appending(path: folder)

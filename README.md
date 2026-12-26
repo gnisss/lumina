@@ -12,7 +12,7 @@
   - **lumina-agent** 支持 OpenAI 兼容和 Gemini 原生两种协议。可在 App 设置里选择，或用 LUMINA_VLM_PROTOCOL（openai / gemini）、LUMINA_VLM_ENDPOINT、LUMINA_VLM_MODEL 和 LUMINA_VLM_API_KEY 指定。旧配置 open_ai 继续有效，旧版 Ollama 地址按同一主机的 OpenAI 兼容接口解析。
   - 自动打标和手动建议向所选模型发送图片预览图或完整视频原件，以及该素材已有标签（最多 32 个）和库内常用标签（最多 96 个），用于复用词表、减少同义重复和生成可检索的画面描述。浏览器采集只补标签和空缺描述。App 的「Agent 建议」可新增标签、删除明确提出移除的视觉标签，并补充空缺的画面描述。保留已有描述、分类和模型未提及的标签。
   - `lumina-server`：
-    - `--mcp`：标准 JSON-RPC 2.0 **MCP Stdio Server**（`search_assets`、`get_asset`、`list_folders`、`list_tags`、`library_info`、`rebuild_index`、`propose_changes`、`list_pending_proposals`、`apply_changes`、`undo_changes`）。
+    - `--mcp`：标准 JSON-RPC 2.0 **MCP Stdio Server**（`search_assets`、`get_asset`、`list_folders`、`create_folder`、`list_tags`、`library_info`、`rebuild_index`、`propose_changes`、`list_pending_proposals`、`apply_changes`、`undo_changes`）。
     - `--http`：默认监听本机 `127.0.0.1:41590` 的 Bearer Token 认证 API（`/api/v1/health`、`/api/v1/stats`、`/api/v1/search`、`/api/v1/assets/{id}` GET/PATCH/DELETE、`/api/v1/assets/{id}/thumbnail`、`/api/v1/assets/{id}/file`、`/api/v1/assets/{id}/auto-tag`（只生成建议）、`/api/v1/assets/{id}/agent-tag`（直接写入）、`/api/v1/ingest`、`/api/v1/import`、`/api/v1/undo`）。首次启动自动在 `<library>/.lumina/api_token` 生成 160-bit 随机 Token（权限 `0600`），可用 `--print-token` 查看。
   - `lumina-ffi`：通过 UniFFI 将 Rust 核心引擎导出为原生 Swift API（含 `import_file`、`search_json`、`stats_json`、`propose_tags_json`、`apply_proposal_json`、`undo_last`、`delete_asset`）。
 - **macOS 原生外壳（`macos/`）**：
@@ -46,6 +46,20 @@
    make run
    ```
    打开后点击侧栏左下角的「Lumina」，在「素材库」中选择目录即可。端口和本机凭据由 App 自动管理。
+
+## Agent 检索与整理（0.2.12 起）
+
+升级后重新加载 Lumina MCP，或重启 Codex 和 Antigravity。原来的启动命令和素材库配置可沿用。macOS 上，MCP 优先通过同用户、本机同一可执行文件的专用连接，复用相同目录和连接模式的后台服务。无需给 Agent 填写采集器的凭据。没有运行后台服务时，MCP 在首次工具调用时直接打开素材库。有本机缓存目录时，独立索引按库隔离，根据变更日志续读。首次连接、旧库缺日志或缓存失配时会重新扫描。若系统拒绝访问，请打开 Lumina 并确认同一 NAS 已连接，检查「系统设置 → 隐私与安全性 → 文件与文件夹 → Lumina → 网络宗卷」。
+
+| 想做什么 | 调用方式 |
+| --- | --- |
+| 找素材 | `search_assets` 默认返回 10 条摘要，每项最多 4 个标签和 60 字描述，视频附已知尺寸、时长。用 `detail: "id"` 仅取编号。 |
+| 阅读指定内容 | `get_asset` 接受单个 ID 或最多 500 行链接。可用 `fields: ["ai_caption","tags"]` 精确选字段，始终保留 ID。搜索也支持选字段。需要完整元数据时用 `detail: "full"`，其中可能包含来源和外部路径。 |
+| 取文件、缩略图或视频预览图 | 给 `get_asset` 加 `media`，取值为 `original`、`thumbnail`、`sprite` 或 `all`。返回路径，缺少预览时按需生成，每页最多处理 10 项预览。工具不会把媒体内容编码进文本。 |
+| 查看标签和分类 | `list_tags` 按频次降序，`list_folders` 含空分类，均支持 `query`，每页默认 20 项。查看库路径时使用 `library_info` 的 `include_paths: true`。 |
+| 批量整理 | `propose_changes` 只生成提案。用 `list_pending_proposals` 加 `proposal_id` 和 `detail: "full"` 分页查看修改项。批准后用 `apply_changes` 整批写入。可用回执中 `undo_record.batch_id` 调用 `undo_changes` 撤销本会话最近一批。提案和撤销记录仅保留在各自会话中。 |
+
+列表可设 `limit`（1–500）和 `offset`。当 `has_more` 为真，保持其他参数不变，将 `next_offset` 作为下一页的 `offset`。默认每页按 12 KiB 紧凑 JSON 文本控制返回量，`max_bytes` 可设为 1024–131072，以 UTF-8 字节计。单条过长时缩减字段或提高预算。直接修改磁盘上的元数据可能不会更新变更日志，此时可用 `rebuild_index` 重新扫描。
 
 ## 下载和安装发布包
 
@@ -94,11 +108,14 @@ GitHub 仓库的 **[Releases](https://github.com/gnisss/lumina/releases/latest)*
 
 分类和自动标签开关会即时保存，采集器只使用已有分类。整页采集时请保持弹窗打开。「停止」会让已提交的素材完成处理，可单独重试明确失败的项目。标为「待核对」的项目请先到 App 中确认，避免重复提交。
 
-### 采集平台视频（App 和插件 0.2.0 起）
+### 从链接采集（App 0.2.11、采集器 0.2.10 起）
 
-1. 在插件选择已有分类，将 X 的 `/video/N` 地址或 YouTube、Bilibili、TikTok、Instagram、Facebook 的公开视频链接粘贴到「图片或视频地址」，点击「采集」。单次任务只处理单条视频，优先选取可用的最高分辨率，必要时合并音视频轨并封装为 MP4。
-2. 解析任务提交后可关闭弹窗，重新打开可查看最近一次任务的进度。下载由连接的 Lumina 服务执行，请保持服务运行。每个视频最大 2 GiB，任务并发上限为 2，下载阶段最长 30 分钟。本机需要预留分轨与合并文件的空间。平台登录要求、地区和公开画质会影响结果。
-3. 视频会保留来源链接并检查内容重复。进度查询短暂超时时会重连同一任务。若解析失败，请保持弹窗打开，插件会从已打开的原网页查找唯一可用的视频。X 视频还会按帖子编号和附件序号尝试公开嵌入页及原帖。图片和媒体直链沿用原采集流程，单个网页素材仍限 100 MiB。X 混合帖子和 `/photo/N` 优先使用已打开的帖子，必要时临时打开公开嵌入页，按附件位置匹配。
+- **App** 先在侧栏选好文件夹，再点顶部「＋」旁的链接图标，或按 ⌘L。粘贴单条作品链接、完整分享文案、图片或视频直链，点「采集」。不选文件夹时可在「全部素材」中查看。面板内可开启采集后自动打标签，初始关闭。任务结束后会显示新增、重复和失败数量，失败时可重新打开面板修改原文。
+- **浏览器** 在「分享链接或文案」中粘贴同样的内容，也可在单条作品页点「采集当前页」。帖子解析优先使用已打开的原页，必要时会临时打开后台标签页。普通网页仍使用原有的高清素材扫描。读取图集和保存网页素材期间请保持插件弹窗打开。
+- **平台** 识别抖音、小红书、快手、微博、B 站、TikTok、Instagram、X / Twitter、Reddit、YouTube、Facebook 的单条作品链接。网页提供可用媒体时，按附件分别保存图片、视频和 Live 图的动态视频，优先高清版本。X 的 `/photo/N` 和 `/video/N` 只取指定附件。快手使用原页解析。短链接展开失败时，可粘贴浏览器地址栏中的完整作品链接。
+- **App 与浏览器配合** 从 App 0.2.12 和采集器 0.2.11 起，在采集器弹窗点「更新采集器」或在扩展管理页重新加载，确认已与 Lumina 配对并跟随 App。浏览器运行时，App 能通过已配对的采集器读取对应作品页、下载附件并保存到 App 当前选定的分类。需要登录时先在该浏览器里打开作品。只传递请求所需的链接、附件地址和采集选项，不导出浏览器 Cookie。未配对或浏览器未运行时，App 使用独立的临时网页会话。若提交后未收到确认，请先检查素材库。
+- **限制**地区、页面加载情况、公开画质和平台访问限制都会影响可获取的内容。图库中相同文件会跳过。直接采集的单个网页文件上限为 100 MiB。
+- **后台视频** 支持的单视频任务由当前 Lumina 服务下载并按需合并音视频轨，单条上限 2 GiB，最多同时处理两条，下载阶段最长 30 分钟。提交后可关闭插件弹窗，再次打开可查看最近一次视频任务的进度。请保持服务运行。
 
 服务提供需要 Token 的 `POST /api/v1/videos` 和 `GET /api/v1/videos/{id}`。任务进度仅存在服务内存中，重启后不恢复。使用远程服务时，请将服务端和客户端同步更新。
 

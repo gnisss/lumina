@@ -296,3 +296,64 @@ struct SelectionInspector: View {
         .font(.callout)
     }
 }
+
+struct ShareImportPanel: View {
+    @Environment(AssetStore.self) private var store
+    @FocusState private var editing: Bool
+    @AppStorage("lumina.share.autoTag") private var autoTag = false
+
+    var body: some View {
+        @Bindable var store = store
+        let canSubmit = store.isConnected && !store.stopAfterCurrent
+            && !store.shareDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        VStack(alignment: .leading, spacing: 13) {
+            HStack {
+                Text("从链接采集").font(.headline)
+                Spacer()
+                if store.isConnected {
+                    Label(store.activeImportFolder ?? "全部素材", systemImage: "folder")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+            }
+            HStack(spacing: 9) {
+                Image(systemName: "link").foregroundStyle(.secondary)
+                TextField("粘贴分享文案、作品链接或媒体直链", text: $store.shareDraft, axis: .vertical)
+                    .textFieldStyle(.plain).lineLimit(1...4)
+                    .focused($editing)
+                    .onKeyPress(.return) {
+                        if canSubmit { store.collectShare(autoTag: autoTag) }
+                        return .handled
+                    }
+                if !store.shareDraft.isEmpty {
+                    Button { store.shareDraft = ""; editing = true } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }.buttonStyle(.plain).accessibilityLabel("清空链接")
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 11)
+            .background(.primary.opacity(0.055), in: .rect(cornerRadius: 13))
+            .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(
+                editing ? Color.accentColor.opacity(0.65) : .primary.opacity(0.12), lineWidth: editing ? 1.5 : 0.5
+            ).allowsHitTesting(false) }
+            HStack {
+                if store.isConnected {
+                    Toggle("采集后自动打标签", isOn: $autoTag).toggleStyle(.checkbox).font(.callout)
+                } else {
+                    Button("连接素材库…") {
+                        store.showShare = false
+                        store.settingsTab = .server
+                        store.showConnectionSheet = true
+                    }.buttonStyle(.borderless)
+                }
+                Spacer()
+                Button("采集") { store.collectShare(autoTag: autoTag) }
+                    .buttonStyle(.glassProminent).controlSize(.large)
+                    .keyboardShortcut(.defaultAction).disabled(!canSubmit)
+            }
+        }
+        .padding(18).frame(width: 408)
+        .onAppear { editing = true }
+        .onExitCommand { store.showShare = false }
+    }
+}

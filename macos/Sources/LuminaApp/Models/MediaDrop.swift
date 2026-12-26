@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 enum ImportSource: Sendable {
     case file(URL, preserve: Bool)
     case link(URL)
+    case share(String, autoTag: Bool)
     case bytes(Data, String)
 }
 

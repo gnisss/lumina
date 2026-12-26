@@ -1,25 +1,21 @@
 import Foundation
 import CollectorBridge
 
-// A single request per invocation, framed as specified by Chromium native messaging.
-func readExactly(_ count: Int) throws -> Data {
-    var data = Data()
-    while data.count < count {
-        guard let chunk = try FileHandle.standardInput.read(upToCount: count - data.count), !chunk.isEmpty
-        else { throw CocoaError(.fileReadCorruptFile) }
-        data.append(chunk)
-    }
-    return data
-}
-func current() throws -> [String:String] {
+func run() throws {
     guard CommandLine.arguments.count >= 2 else { throw CocoaError(.fileReadNoPermission) }
-    let length = try readExactly(4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
-    guard (1...512).contains(length) else { throw CocoaError(.fileReadTooLarge) }
-    let request = try readExactly(Int(length))
+    let origin = CommandLine.arguments[1]
+    let request = try BrowserRelay.read(.standardInput, maxBytes: 512)
+    // The browser may start before the App publishes its destination. Recheck
+    // the approved origin against that destination on every relayed request.
+    if origin.range(of: "^chrome-extension://[a-p]{32}/$", options: .regularExpression) != nil,
+       try JSONDecoder().decode([String:String].self, from: request) == ["action":"listen"] {
+        try BrowserRelay.listen(origin: origin)
+        return
+    }
     let target = try JSONDecoder().decode(CollectorBridge.self, from: Data(contentsOf: CollectorBridge.file))
-    return try target.response(origin: CommandLine.arguments[1], request: request)
+    let reply = try target.response(origin: origin, request: request)
+    try BrowserRelay.write(JSONEncoder().encode(reply), to: .standardOutput)
 }
-let reply = (try? current()) ?? ["error":"unavailable"]
-let bytes = try JSONEncoder().encode(reply)
-var size = UInt32(bytes.count)
-FileHandle.standardOutput.write(Data(bytes: &size, count: 4) + bytes)
+
+do { try run() }
+catch { try? BrowserRelay.write(JSONEncoder().encode(["error":"unavailable"]), to: .standardOutput) }

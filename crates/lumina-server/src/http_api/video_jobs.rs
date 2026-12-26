@@ -42,6 +42,10 @@ pub(super) struct Request {
     auto_tag: Option<bool>,
 }
 
+fn digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit())
+}
+
 // Only dedicated public video routes. Never pass generic URLs, playlists,
 // credentials, custom ports or downloader options from the extension.
 fn platform(url: &Url) -> Option<&'static str> {
@@ -55,7 +59,7 @@ fn platform(url: &Url) -> Option<&'static str> {
     let host = url.host_str()?;
     let host = host.strip_prefix("www.").unwrap_or(host);
     let path = url.path().trim_matches('/');
-    if path.is_empty() {
+    if path.is_empty() && !matches!(host, "douyin.com" | "m.douyin.com") {
         return None;
     }
     let query = |key: &str| url.query_pairs().any(|(k, v)| k == key && !v.is_empty());
@@ -86,10 +90,42 @@ fn platform(url: &Url) -> Option<&'static str> {
             Some("TikTok")
         }
         "vm.tiktok.com" | "vt.tiktok.com" if parts.len() == 1 => Some("TikTok"),
-        "instagram.com"
+        "douyin.com" | "m.douyin.com" | "iesdouyin.com"
+            if matches!(&parts[..],
+            ["video", id] | ["share", "video", id] if digits(id))
+                || url
+                    .query_pairs()
+                    .any(|(k, v)| k == "modal_id" && digits(&v)) =>
+        {
+            Some("Douyin")
+        }
+        "v.douyin.com" if parts.len() == 1 => Some("Douyin"),
+        "xiaohongshu.com" | "m.xiaohongshu.com"
+            if matches!(&parts[..],
+            ["explore", id] | ["discovery", "item", id] | ["user", "profile", _, id]
+                if (16..=32).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_hexdigit())) =>
+        {
+            Some("Xiaohongshu")
+        }
+        "xhslink.com" if matches!(&parts[..], [_] | ["a" | "o", _]) => Some("Xiaohongshu"),
+        "weibo.com" | "weibo.cn" | "m.weibo.cn" | "video.weibo.com" | "h5.video.weibo.com"
+            if matches!(&parts[..], [user, id] if (digits(user) || matches!(*user, "detail" | "status")) && !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric()))
+                || matches!(&parts[..], ["tv","show", id] | ["show", id] if id.contains(':') && id.split(':').all(digits))
+                || (path == "show" && query("fid")) =>
+        {
+            Some("Weibo")
+        }
+        "reddit.com" | "old.reddit.com" | "new.reddit.com" | "m.reddit.com"
+            if matches!(&parts[..], ["comments", id, ..] | ["r" | "user", _, "comments" | "s", id, ..]
+                if !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric())) =>
+        {
+            Some("Reddit")
+        }
+        "redd.it" if parts.len() == 1 => Some("Reddit"),
+        "instagram.com" | "m.instagram.com"
             if matches!(
                 &parts[..],
-                ["reel" | "reels" | "tv" | "p", _] | [_, "reel", _]
+                ["reel" | "reels" | "tv" | "p", _] | [_, "reel" | "reels" | "tv" | "p", _]
             ) =>
         {
             Some("Instagram")
@@ -115,8 +151,18 @@ async fn normalize(state: &AppState, mut url: Url, site: &str) -> Result<Url> {
         validate_external_url_async(&url).await?;
         if matches!(
             url.host_str(),
-            Some("b23.tv" | "vm.tiktok.com" | "vt.tiktok.com" | "fb.watch")
-        ) || url.path().starts_with("/share/")
+            Some(
+                "b23.tv"
+                    | "vm.tiktok.com"
+                    | "vt.tiktok.com"
+                    | "fb.watch"
+                    | "v.douyin.com"
+                    | "xhslink.com"
+                    | "www.xhslink.com"
+                    | "redd.it"
+            )
+        ) || (site == "Facebook" && url.path().starts_with("/share/"))
+            || (site == "Reddit" && url.path().contains("/s/"))
             || url.path().starts_with("/t/")
         {
             let response = state.http_client.get(url.clone()).send().await?;
@@ -136,6 +182,32 @@ async fn normalize(state: &AppState, mut url: Url, site: &str) -> Result<Url> {
             && let Some((_, id)) = url.path().split_once("/video/")
         {
             url.set_path(&format!("/video/{id}"));
+        }
+        if site == "Douyin" {
+            let id = url
+                .query_pairs()
+                .find(|(k, v)| k == "modal_id" && digits(v))
+                .map(|(_, v)| v.into_owned())
+                .or_else(|| {
+                    url.path()
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .filter(|id| digits(id))
+                        .map(str::to_owned)
+                })
+                .context("无效的抖音作品编号")?;
+            url = Url::parse(&format!("https://www.douyin.com/video/{id}"))?;
+        }
+        if site == "Xiaohongshu" {
+            let id = url
+                .path()
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or_default();
+            url.set_path(&format!("/explore/{id}"));
+            url.set_host(Some("www.xiaohongshu.com"))?;
         }
         url.set_fragment(None);
         return Ok(url);
@@ -239,6 +311,19 @@ async fn run(
     .await
     .context("解析视频地址超时")?
     .context("无法展开视频地址，请粘贴原网页完整链接")?;
+    // Keep only parameters that identify the work in permanent library metadata.
+    let mut source = url.clone();
+    let keys = ["v", "p", "fid", "mid", "fbid", "story_fbid"];
+    source.set_query(None);
+    for (key, value) in url.query_pairs() {
+        if keys.contains(&key.as_ref())
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_-:".contains(c))
+        {
+            source.query_pairs_mut().append_pair(&key, &value);
+        }
+    }
     let dir = std::env::temp_dir().join(format!("lumina-video-{id}"));
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -401,7 +486,7 @@ async fn download(url: &Url, site: &str, dir: &Scratch, jobs: &Jobs, id: &str) -
         .kill_on_drop(true)
         .args(["--ignore-config", "--no-plugin-dirs", "--no-remote-components", "--no-cache-dir"])
         .args(["--no-playlist", "--playlist-items", "1", "--match-filter", "!is_live & !has_drm"])
-        .args(["--use-extractors", "Twitter,Youtube,Facebook,FacebookReel,Instagram,TikTok,BiliBili"])
+        .args(["--use-extractors", "Twitter,Youtube,Facebook,FacebookReel,Instagram,TikTok,BiliBili,Douyin,XiaoHongShu,Weibo,WeiboVideo,Reddit"])
         .args(["--socket-timeout", "15", "--retries", "2", "--fragment-retries", "2"])
         .args(["--abort-on-unavailable-fragments", "--max-filesize", "2G", "--no-simulate"])
         .args(["--no-warnings", "--progress", "--newline", "--progress-delta", "0.3"])

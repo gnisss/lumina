@@ -1,24 +1,32 @@
+mod assets;
+#[cfg(target_os = "macos")]
+pub(crate) mod bridge;
+mod page;
+#[cfg(test)]
+mod tests;
+
+use page::Page;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use lumina_core::LuminaLibrary;
-use lumina_core::models::{AssetPatch, ChangeProposal, SearchFilter};
+use lumina_core::models::{AssetPatch, ChangeProposal};
 use lumina_core::storage::validate_asset_id;
+use lumina_core::{LuminaLibrary, SessionHistory};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
 use crate::lock;
 
 const MAX_PENDING_PROPOSALS: usize = 200;
-const DEFAULT_MCP_SEARCH_LIMIT: usize = 50;
-const MAX_MCP_SEARCH_LIMIT: usize = 500;
 
 /// Pending proposals keyed by `proposal_id` with insertion-order eviction.
 #[derive(Default)]
 struct ProposalStore {
+    history: SessionHistory,
     order: VecDeque<String>,
     items: BTreeMap<String, ChangeProposal>,
 }
@@ -40,23 +48,99 @@ impl ProposalStore {
         self.order.retain(|k| k != id);
         Some(removed)
     }
-
-    fn list(&self) -> Vec<&ChangeProposal> {
-        self.order
-            .iter()
-            .filter_map(|id| self.items.get(id))
-            .collect()
+}
+fn clip(text: &str, length: usize) -> String {
+    match text.char_indices().nth(length) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
     }
 }
 
-/// Standard MCP (Model Context Protocol) JSON-RPC 2.0 Stdio Server.
-/// Compatible with Codex, Antigravity, Claude Desktop, and Cursor.
-pub fn run_mcp_stdio(lib: Arc<Mutex<LuminaLibrary>>) -> Result<()> {
+fn public_error(err: &anyhow::Error) -> String {
+    if let Some(io) = err.downcast_ref::<io::Error>() {
+        if io.kind() == io::ErrorKind::PermissionDenied {
+            return "访问被 macOS 拒绝。请打开 Lumina 并连接同一素材库，确认已允许访问网络宗卷，再重试。".into();
+        }
+    }
+    let message = err.to_string();
+    if message.contains("/Volumes/") || message.contains("/Users/") {
+        return "素材库读写失败，请检查共享连接、文件和访问权限".into();
+    }
+    clip(&message, 512)
+}
+
+struct Backend {
+    root: PathBuf,
+    cache: Option<PathBuf>,
+    nas: bool,
+    #[cfg(target_os = "macos")]
+    client: Option<bridge::Client>,
+    direct: Option<Arc<Mutex<LuminaLibrary>>>,
+    session: ProposalStore,
+}
+
+impl Backend {
+    fn call(&mut self, name: &str, args: &Value) -> Result<Value> {
+        if self.direct.is_none() {
+            #[cfg(target_os = "macos")]
+            {
+                if self.client.is_none() {
+                    self.client = bridge::Client::connect(&self.root, self.nas)?;
+                }
+                if let Some(client) = &mut self.client {
+                    match client.call(name, args) {
+                        Ok(result) => return result.map_err(anyhow::Error::msg),
+                        Err(_) => {
+                            // An interrupted write may already be committed. Never replay it.
+                            self.client = None;
+                            bail!(
+                                "Lumina 后台连接已中断，原会话已结束。请核对上次操作，未自动重试。"
+                            );
+                        }
+                    }
+                }
+            }
+            if self.nas {
+                anyhow::ensure!(self.cache.is_some(), "NAS 素材库需要独立本机缓存");
+                crate::require_share(&self.root)?;
+                anyhow::ensure!(
+                    self.root.join("assets").try_exists()?,
+                    "NAS 目标不是已有的 Lumina 素材库"
+                );
+            }
+            let lib = match &self.cache {
+                Some(cache) if self.root.try_exists()? => {
+                    LuminaLibrary::open_mcp_cached(self.root.clone(), std::path::absolute(cache)?)?
+                }
+                Some(cache) => {
+                    LuminaLibrary::open_with_cache(&self.root, std::path::absolute(cache)?)?
+                }
+                None => LuminaLibrary::open(&self.root)?,
+            };
+            self.direct = Some(Arc::new(Mutex::new(lib)));
+        }
+        dispatch_tool(
+            name,
+            args,
+            self.direct.as_ref().context("未连接素材库")?,
+            &mut self.session,
+        )
+    }
+}
+
+pub fn run_mcp_stdio(root: PathBuf, cache: Option<PathBuf>, nas: bool) -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
-    let mut pending = ProposalStore::default();
-
+    let mut backend = Backend {
+        root,
+        cache,
+        nas,
+        direct: None,
+        #[cfg(target_os = "macos")]
+        client: None,
+        session: ProposalStore::default(),
+    };
     for line in stdin.lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -82,7 +166,7 @@ pub fn run_mcp_stdio(lib: Arc<Mutex<LuminaLibrary>>) -> Result<()> {
             continue;
         };
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+        let params = &req["params"];
 
         let response = match method {
             "initialize" => json!({
@@ -105,18 +189,16 @@ pub fn run_mcp_stdio(lib: Arc<Mutex<LuminaLibrary>>) -> Result<()> {
             }),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                match dispatch_tool(name, &args, &lib, &mut pending) {
+                let empty = json!({});
+                let args = params.get("arguments").unwrap_or(&empty);
+                match backend.call(name, args) {
                     Ok(payload) => json!({
                         "jsonrpc": "2.0",
                         "id": id,
                         "result": {
                             "content": [{
                                 "type": "text",
-                                "text": serde_json::to_string_pretty(&payload)?
+                                "text": page::compact(payload)?
                             }]
                         }
                     }),
@@ -127,7 +209,7 @@ pub fn run_mcp_stdio(lib: Arc<Mutex<LuminaLibrary>>) -> Result<()> {
                             "isError": true,
                             "content": [{
                                 "type": "text",
-                                "text": format!("{err:#}")
+                                "text": public_error(&err)
                             }]
                         }
                     }),
@@ -148,119 +230,156 @@ pub fn run_mcp_stdio(lib: Arc<Mutex<LuminaLibrary>>) -> Result<()> {
 }
 
 fn tool_definitions() -> Value {
-    json!([
-        {
-            "name": "search_assets",
-            "description": "按自然语言关键词（支持中文分词外子串匹配）、标签、文件夹、媒体类型、主色调、最低评分或未打标状态检索灵感素材库",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "搜索关键词（空格分隔多词为 AND）" },
-                    "kind": { "type": "string", "enum": ["image", "video", "animated_image", "other"] },
-                    "folder": { "type": "string" },
-                    "include_tags": { "type": "array", "items": { "type": "string" } },
-                    "exclude_tags": { "type": "array", "items": { "type": "string" } },
-                    "min_rating": { "type": "integer", "minimum": 0, "maximum": 5 },
-                    "hex_color": { "type": "string", "description": "主色调筛选，如 #355C7D" },
-                    "min_color_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
-                    "untagged": { "type": "boolean", "description": "仅返回尚无标签的素材" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 },
-                    "offset": { "type": "integer", "minimum": 0, "default": 0 }
-                }
-            }
-        },
-        {
-            "name": "get_asset",
-            "description": "通过素材 ID 或 Lumina 的复制素材链接获取元数据、原文件路径、缩略图和视频雪碧图路径。支持多行链接。",
-            "inputSchema": {
-                "type": "object",
-                "required": ["asset_id"],
-                "properties": {
-                    "asset_id": { "type": "string", "description": "素材 ID、lumina://asset/<ID>，或多条链接，每行一条" }
-                }
-            }
-        },
-        {
-            "name": "list_folders",
-            "description": "列出当前素材库所有文件夹（含空文件夹）及素材数量",
-            "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
-            "name": "create_folder",
-            "description": "新建自定义分类文件夹（持久化保存到 folders.json）",
-            "inputSchema": {
-                "type": "object",
-                "required": ["name"],
-                "properties": {
-                    "name": { "type": "string", "description": "文件夹名称" }
-                }
-            }
-        },
-        {
-            "name": "list_tags",
-            "description": "列出当前素材库所有标签及使用频次",
-            "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
-            "name": "library_info",
-            "description": "获取素材库根目录路径、素材总数与撤销栈状态概览",
-            "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
-            "name": "rebuild_index",
-            "description": "从磁盘 metadata.json 重新构建 SQLite 搜索索引",
-            "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
-            "name": "propose_changes",
-            "description": "为素材拟定批量打标、归类、备注或画面描述修改计划（不会立即写入，需调用 apply_changes 确认）",
-            "inputSchema": {
-                "type": "object",
-                "required": ["summary", "patches"],
-                "properties": {
-                    "summary": { "type": "string" },
-                    "patches": {
-                        "type": "array",
-                        "minItems": 1,
-                        "items": {
-                            "type": "object",
-                            "required": ["asset_id"],
-                            "properties": {
-                                "asset_id": { "type": "string" },
-                                "add_tags": { "type": "array", "items": { "type": "string" } },
-                                "remove_tags": { "type": "array", "items": { "type": "string" } },
-                                "set_folders": { "type": "array", "items": { "type": "string" } },
-                                "set_ai_caption": { "type": "string" },
-                                "set_notes": { "type": "string" },
-                                "set_rating": { "type": "integer", "minimum": 0, "maximum": 5 }
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        {
-            "name": "list_pending_proposals",
-            "description": "查看当前尚未应用的修改计划",
-            "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
-            "name": "apply_changes",
-            "description": "应用指定 proposal_id 的修改计划并写入撤销栈",
-            "inputSchema": {
-                "type": "object",
-                "required": ["proposal_id"],
-                "properties": {
-                    "proposal_id": { "type": "string" }
-                }
-            }
-        },
-        {
-            "name": "undo_changes",
-            "description": "撤销最近一次通过 apply_changes 应用的批量修改",
-            "inputSchema": { "type": "object", "properties": {} }
+    let text = json!({"type":"string"});
+    let strings = json!({"type":"array","items":text});
+    let number = json!({"type":"integer","minimum":0,"maximum":5});
+    let mut tools = Vec::new();
+    let mut add = |name: &str,
+                   description: &str,
+                   mut props: Value,
+                   required: &[&str],
+                   limit: usize| {
+        if limit > 0 {
+            props["limit"] =
+                json!({"type":"integer","minimum":1,"maximum":page::MAX_ITEMS,"default":limit});
+            props["offset"] = json!({"type":"integer","minimum":0});
+            props["max_bytes"] = json!({"type":"integer","minimum":1024,"maximum":page::MAX_BYTES,"default":page::DEFAULT_BYTES});
         }
-    ])
+        let mut schema = json!({"type":"object","properties":props});
+        if !required.is_empty() {
+            schema["required"] = json!(required);
+        }
+        tools.push(json!({"name":name,"description":description,"inputSchema":schema}));
+    };
+    let detail = json!({"type":"string","enum":["id","summary","full"],"default":"summary"});
+    let fields = json!({"type":"array","items":text,"description":"指定元数据字段，始终含 id"});
+    add(
+        "search_assets",
+        "关键词空格分隔取交集。默认摘要，续页传 next_offset 到 offset。",
+        json!({
+            "query":text,"kind":{"type":"string","enum":["image","video","animated_image","other"]},
+            "folder":text,"include_tags":strings,"exclude_tags":strings,"min_rating":number,
+            "hex_color":text,"min_color_ratio":{"type":"number","minimum":0,"maximum":1},
+            "untagged":{"type":"boolean"},"detail":detail,"fields":fields
+        }),
+        &[],
+        10,
+    );
+    add(
+        "get_asset",
+        "素材 ID 或 lumina://asset/ID，每行一条，最多 500 项。按需获取路径，缺预览时生成。",
+        json!({
+            "asset_id":text,"detail":detail,"fields":fields,
+            "media":{"type":"string","enum":["none","original","thumbnail","sprite","all"]}
+        }),
+        &["asset_id"],
+        10,
+    );
+    add(
+        "list_folders",
+        "文件夹及数量，含空文件夹",
+        json!({"query":text}),
+        &[],
+        20,
+    );
+    add(
+        "create_folder",
+        "新建分类",
+        json!({"name":text}),
+        &["name"],
+        0,
+    );
+    add(
+        "list_tags",
+        "按频次列出标签，可筛关键词",
+        json!({"query":text}),
+        &[],
+        20,
+    );
+    add(
+        "library_info",
+        "素材数与会话状态",
+        json!({"include_paths":{"type":"boolean"}}),
+        &[],
+        0,
+    );
+    add("rebuild_index", "从磁盘全量重建索引", json!({}), &[], 0);
+    add(
+        "propose_changes",
+        "仅拟定批量修改，获批准后用 apply_changes 写入",
+        json!({
+            "summary":text,"patches":{"type":"array","minItems":1,"items":{"type":"object","required":["asset_id"],
+            "properties":{"asset_id":text,"add_tags":strings,"remove_tags":strings,"set_folders":strings,
+            "set_ai_caption":text,"set_notes":text,"set_rating":number,"set_favorite":{"type":"boolean"}}}}
+        }),
+        &["summary", "patches"],
+        0,
+    );
+    add(
+        "list_pending_proposals",
+        "待审批提案。传 proposal_id 和 full 可逐页看修改项",
+        json!({
+            "proposal_id":text,"detail":{"type":"string","enum":["summary","full"]}
+        }),
+        &[],
+        20,
+    );
+    add(
+        "apply_changes",
+        "原子应用已批准提案",
+        json!({"proposal_id":text}),
+        &["proposal_id"],
+        0,
+    );
+    add(
+        "undo_changes",
+        "撤销本会话最近一批修改，可指定 batch_id 核对",
+        json!({"batch_id":text}),
+        &[],
+        0,
+    );
+    Value::Array(tools)
+}
+
+fn proposal_info(proposal: &ChangeProposal) -> Value {
+    json!({"proposal_id":proposal.proposal_id,"summary":clip(&proposal.summary,80),
+        "count":proposal.patches.len()})
+}
+
+fn list_proposals(args: &Value, pending: &ProposalStore) -> Result<Value> {
+    let page = Page::new(args, 20)?;
+    let full = args["detail"] == "full";
+    if let Some(id) = args.get("proposal_id") {
+        let proposal = pending
+            .items
+            .get(id.as_str().context("无效的提案编号")?)
+            .context("本会话中没有该提案")?;
+        if full {
+            let mut result = page.list(
+                "patches",
+                proposal.patches.iter().skip(page.offset),
+                |patch| Ok(serde_json::to_value(patch)?),
+            )?;
+            result["proposal_id"] = json!(proposal.proposal_id);
+            return Ok(result);
+        }
+        return Ok(json!({"proposal":proposal_info(proposal)}));
+    }
+    page.list(
+        "proposals",
+        pending
+            .order
+            .iter()
+            .skip(page.offset)
+            .filter_map(|id| pending.items.get(id)),
+        |p| {
+            if full {
+                Ok(serde_json::to_value(p)?)
+            } else {
+                Ok(proposal_info(p))
+            }
+        },
+    )
 }
 
 fn dispatch_tool(
@@ -270,241 +389,114 @@ fn dispatch_tool(
     pending: &mut ProposalStore,
 ) -> Result<Value> {
     match name {
-        "search_assets" => {
-            let mut filter: SearchFilter =
-                serde_json::from_value(args.clone()).context("invalid search_assets arguments")?;
-            filter.limit = Some(
-                filter
-                    .limit
-                    .unwrap_or(DEFAULT_MCP_SEARCH_LIMIT)
-                    .clamp(1, MAX_MCP_SEARCH_LIMIT),
-            );
+        "search_assets" => assets::search(args, lib),
+        "get_asset" => assets::get(args, lib),
+        "list_folders" | "list_tags" => {
+            let page = Page::new(args, 20)?;
+            let query = args["query"].as_str().unwrap_or("").trim();
             let mut guard = lock(lib);
             guard.refresh_if_changed()?;
-            let items = guard.search(&filter)?;
-            Ok(json!({ "count": items.len(), "items": items }))
-        }
-        "get_asset" => {
-            let raw = args
-                .get("asset_id")
-                .and_then(Value::as_str)
-                .context("missing asset_id")?;
-            let ids: Vec<_> = raw
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.strip_prefix("lumina://asset/").unwrap_or(s))
-                .take(MAX_MCP_SEARCH_LIMIT + 1)
-                .collect();
-            if ids.is_empty() || ids.len() > MAX_MCP_SEARCH_LIMIT {
-                bail!("请提供 1 到 {MAX_MCP_SEARCH_LIMIT} 条素材链接或 ID");
+            if name == "list_tags" {
+                let tags = guard.index.tag_page(query, page.limit + 1, page.offset)?;
+                drop(guard);
+                page.counts("tags", tags)
+            } else {
+                let folders = guard.list_folders()?;
+                drop(guard);
+                let query = query.to_lowercase();
+                page.counts(
+                    "folders",
+                    folders
+                        .into_iter()
+                        .filter(|(f, _)| query.is_empty() || f.to_lowercase().contains(&query))
+                        .skip(page.offset),
+                )
             }
-            for id in &ids {
-                validate_asset_id(id)?;
-            }
-            let guard = lock(lib);
-            let read = |id: &str| -> Result<Value> {
-                let meta = guard.get(id)?;
-                let file_path = guard.storage.original_path(&meta);
-                let thumb_path = guard.storage.thumbnail_path(id);
-                let sprite_path = guard.storage.sprite_path(id);
-                Ok(json!({
-                    "metadata": meta,
-                    "file_path": file_path,
-                    "file_exists": file_path.exists(),
-                    "thumbnail_path": thumb_path.exists().then_some(thumb_path),
-                    "sprite_path": sprite_path.exists().then_some(sprite_path),
-                }))
-            };
-            if ids.len() == 1 {
-                return read(ids[0]);
-            }
-            let items: Vec<_> = ids
-                .iter()
-                .map(|id| {
-                    read(id)
-                        .unwrap_or_else(|_| json!({"asset_id":id, "error":"当前库无法读取该素材"}))
-                })
-                .collect();
-            Ok(json!({"count": items.len(), "items": items}))
-        }
-        "list_folders" => {
-            let mut guard = lock(lib);
-            guard.refresh_if_changed()?;
-            let counts: BTreeMap<String, usize> = guard.list_folders()?.into_iter().collect();
-            Ok(json!({ "folders": counts }))
         }
         "create_folder" => {
-            let name = args
-                .get("name")
-                .and_then(Value::as_str)
-                .context("missing folder name")?;
-            let guard = lock(lib);
-            let created = guard.create_folder(name)?;
-            let counts: BTreeMap<String, usize> = guard.list_folders()?.into_iter().collect();
-            Ok(json!({ "created": created, "folders": counts }))
-        }
-        "list_tags" => {
-            let mut guard = lock(lib);
-            guard.refresh_if_changed()?;
-            let counts: BTreeMap<String, usize> = guard.index.tag_counts()?.into_iter().collect();
-            Ok(json!({ "tags": counts }))
+            let name = args["name"].as_str().context("需要文件夹名称")?;
+            Ok(json!({"created":lock(lib).create_folder(name)?}))
         }
         "library_info" => {
             let mut guard = lock(lib);
             guard.refresh_if_changed()?;
-            Ok(json!({
-                "library_root": guard.storage.root(),
-                "cache_dir": guard.storage.cache_root(),
-                "total_assets": guard.index.count()?,
-                "can_undo": guard.can_undo(),
-                "pending_proposals": pending.items.len(),
-            }))
+            let mut result = json!({"total_assets":guard.index.count()?,
+                "can_undo":pending.history.latest().is_some(),"pending_proposals":pending.items.len()});
+            if args["include_paths"] == true {
+                result["library_root"] = json!(guard.storage.root());
+                result["cache_dir"] = json!(guard.storage.cache_root());
+            }
+            Ok(result)
         }
-        "rebuild_index" => {
-            let mut guard = lock(lib);
-            let indexed = guard.rebuild_index()?;
-            Ok(json!({ "indexed": indexed }))
-        }
+        "rebuild_index" => Ok(json!({"indexed":lock(lib).rebuild_index()?})),
         "propose_changes" => {
-            let summary = args
-                .get("summary")
-                .and_then(Value::as_str)
+            let summary = args["summary"]
+                .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Agent 批量修改建议")
                 .to_string();
             let patches: Vec<AssetPatch> =
-                serde_json::from_value(args.get("patches").cloned().context("missing patches")?)
-                    .context("invalid patches array")?;
+                serde_json::from_value(args["patches"].clone()).context("修改项格式有误")?;
             if patches.is_empty() {
-                bail!("patches must not be empty");
+                bail!("请提供修改项");
             }
-            {
-                let guard = lock(lib);
-                for patch in &patches {
-                    validate_asset_id(&patch.asset_id)?;
-                    // Fail early if an asset does not exist.
-                    let _ = guard.get(&patch.asset_id)?;
+            let mut guard = lock(lib);
+            guard.refresh_if_changed()?;
+            let mut failures = Vec::new();
+            let mut failed = 0;
+            for patch in &patches {
+                if validate_asset_id(&patch.asset_id).is_err()
+                    || !guard.index.has_asset(&patch.asset_id)?
+                    || patch.set_rating.is_some_and(|n| n > 5)
+                {
+                    failed += 1;
+                    if failures.len() < 10 {
+                        failures.push(clip(&patch.asset_id, 32));
+                    }
                 }
+            }
+            drop(guard);
+            if failed > 0 {
+                bail!(
+                    "修改项无效或素材不存在，未创建提案。失败 {failed} 项，前 10 个 ID 为 {}",
+                    failures.join(", ")
+                );
             }
             let proposal = ChangeProposal {
                 proposal_id: Ulid::new().to_string(),
-                source: "mcp-client".to_string(),
+                source: "mcp-client".into(),
                 summary,
                 created_at: Utc::now(),
                 patches,
             };
-            pending.insert(proposal.clone());
-            Ok(json!({
-                "status": "pending_approval",
-                "proposal": proposal
-            }))
+            let info = proposal_info(&proposal);
+            pending.insert(proposal);
+            Ok(json!({"status":"pending_approval","proposal":info}))
         }
-        "list_pending_proposals" => {
-            let list = pending.list();
-            Ok(json!({ "count": list.len(), "proposals": list }))
-        }
+        "list_pending_proposals" => list_proposals(args, pending),
         "apply_changes" => {
-            let proposal_id = args
-                .get("proposal_id")
-                .and_then(Value::as_str)
-                .context("missing proposal_id")?;
-            let proposal = pending
-                .remove(proposal_id)
-                .with_context(|| format!("unknown proposal_id: {proposal_id}"))?;
-            let mut guard = lock(lib);
-            match guard.apply_proposal(&proposal) {
-                Ok(record) => Ok(json!({ "status": "applied", "undo_record": record })),
-                Err(err) => {
-                    // Put the proposal back so the caller can retry after fixing the issue.
-                    pending.insert(proposal);
-                    Err(err)
-                }
-            }
+            let id = args["proposal_id"].as_str().context("缺少提案编号")?;
+            let proposal = pending.items.get(id).context("本会话中没有该提案")?;
+            let record = pending.history.apply(&mut lock(lib), proposal)?;
+            let receipt = json!({"status":"applied","count":record.previous_states.len(),
+                "undo_record":{"batch_id":record.batch_id}});
+            pending.remove(id);
+            Ok(receipt)
         }
         "undo_changes" => {
-            let mut guard = lock(lib);
-            let undone = guard.undo_last()?;
-            Ok(json!({ "undone": undone }))
+            let expected = args
+                .get("batch_id")
+                .map(|id| id.as_str().context("无效的撤销编号"))
+                .transpose()?;
+            match pending.history.undo(&lock(lib), expected)? {
+                Some(record) => Ok(
+                    json!({"undone":clip(&record.summary,80),"batch_id":record.batch_id,
+                    "count":record.previous_states.len()}),
+                ),
+                None => Ok(json!({"undone":null,"count":0})),
+            }
         }
-        other => bail!("Unknown tool: {other}"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn full_propose_apply_undo_flow() {
-        let dir = std::env::temp_dir().join(format!("lumina-mcp-test-{}", Ulid::new()));
-        let lib = Arc::new(Mutex::new(LuminaLibrary::open(&dir).unwrap()));
-        let asset_id = {
-            let guard = lock(&lib);
-            let (meta, _) = guard.storage.import_bytes("sample.png", b"data").unwrap();
-            guard.index.upsert(&meta).unwrap();
-            meta.id
-        };
-
-        let mut pending = ProposalStore::default();
-        let link = format!("lumina://asset/{asset_id}");
-        let mut get =
-            |s: &str| dispatch_tool("get_asset", &json!({"asset_id":s}), &lib, &mut pending);
-        assert_eq!(get(&link).unwrap(), get(&asset_id).unwrap());
-        let batch = get(&format!("{link}\n{link}")).unwrap();
-        assert_eq!(batch["items"][1]["metadata"]["id"], asset_id);
-        assert!(get("lumina://asset/../../outside").is_err());
-        let bad = dispatch_tool(
-            "search_assets",
-            &json!({ "min_rating": "high" }),
-            &lib,
-            &mut pending,
-        );
-        assert!(bad.is_err());
-
-        let proposed = dispatch_tool(
-            "propose_changes",
-            &json!({
-                "summary": "打标签",
-                "patches": [{ "asset_id": asset_id, "add_tags": ["测试"] }]
-            }),
-            &lib,
-            &mut pending,
-        )
-        .unwrap();
-        let pid = proposed["proposal"]["proposal_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-
-        assert_eq!(
-            dispatch_tool("list_pending_proposals", &json!({}), &lib, &mut pending).unwrap()["count"],
-            1
-        );
-        dispatch_tool(
-            "apply_changes",
-            &json!({ "proposal_id": pid }),
-            &lib,
-            &mut pending,
-        )
-        .unwrap();
-        assert_eq!(
-            dispatch_tool("list_tags", &json!({}), &lib, &mut pending).unwrap()["tags"]["测试"],
-            1
-        );
-        assert_eq!(
-            dispatch_tool("library_info", &json!({}), &lib, &mut pending).unwrap()["total_assets"],
-            1
-        );
-
-        let undone = dispatch_tool("undo_changes", &json!({}), &lib, &mut pending).unwrap();
-        assert_eq!(undone["undone"], "打标签");
-        assert_eq!(
-            dispatch_tool("list_tags", &json!({}), &lib, &mut pending).unwrap()["tags"],
-            json!({})
-        );
-
-        std::fs::remove_dir_all(dir).ok();
+        other => bail!("未知工具 {}", clip(other, 64)),
     }
 }

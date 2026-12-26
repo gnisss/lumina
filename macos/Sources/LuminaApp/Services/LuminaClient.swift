@@ -317,27 +317,58 @@ struct LuminaClient: Sendable {
         return try JSONDecoder().decode(ImportEnvelope.self, from: data)
     }
 
-    func ingestRemote(mediaURL: URL, sourceURL: URL? = nil, pageURL: URL? = nil, folder: String? = nil) async throws -> ImportEnvelope {
-        struct IngestBody: Encodable {
-            let mediaURL: String
-            let sourceURL: String?
-            let pageURL: String?
-            let folder: String?
+    struct SharedClip: Codable, Sendable {
+        let media_url: String
+        let candidate_urls: [String]
+        let type: String?
+    }
 
-            enum CodingKeys: String, CodingKey {
-                case mediaURL = "media_url"
-                case sourceURL = "source_url"
-                case pageURL = "page_url"
-                case folder
-            }
+    struct VideoStatus: Decodable, Sendable {
+        let stage: String
+        let bytes: Int64?
+        let total: Int64?
+        let data: ImportEnvelope?
+        let error: String?
+    }
+
+    func startVideo(url: String, folder: String?, autoTag: Bool, library: String) async throws -> String {
+        struct Body: Encodable {
+            let url: String
+            let folder: String?
+            let auto_tag: Bool
+        }
+        struct Job: Decodable { let id: String }
+        let body = try JSONEncoder().encode(Body(url: url, folder: folder, auto_tag: autoTag))
+        let job: Job = try await request(path: "api/v1/videos", method: "POST", body: body,
+                                         timeout: 25, library: library)
+        guard job.id.range(of: "^[0-9A-Z]{26}$", options: .regularExpression) != nil else {
+            throw ConnectionFailure("视频任务编号无效")
+        }
+        return job.id
+    }
+
+    func videoStatus(_ id: String, library: String) async throws -> VideoStatus {
+        try await request(path: "api/v1/videos/\(id)", method: "GET", library: library)
+    }
+
+    func ingestRemote(mediaURL: URL, sourceURL: URL? = nil, pageURL: URL? = nil, folder: String? = nil,
+                      candidates: [String]? = nil, site: String? = nil, autoTag: Bool? = nil,
+                      library: String? = nil) async throws -> ImportEnvelope {
+        struct IngestBody: Encodable {
+            let media_url: String
+            let source_url: String?
+            let page_url: String?
+            let folder: String?
+            let candidate_urls: [String]?
+            let site: String?
+            let auto_tag: Bool?
         }
         let body = try JSONEncoder().encode(IngestBody(
-            mediaURL: mediaURL.absoluteString,
-            sourceURL: sourceURL?.absoluteString,
-            pageURL: pageURL?.absoluteString,
-            folder: folder?.isEmpty == false ? folder : nil
+            media_url: mediaURL.absoluteString, source_url: sourceURL?.absoluteString,
+            page_url: pageURL?.absoluteString, folder: folder?.isEmpty == false ? folder : nil,
+            candidate_urls: candidates, site: site, auto_tag: autoTag
         ))
-        return try await request(path: "api/v1/ingest", method: "POST", body: body)
+        return try await request(path: "api/v1/ingest", method: "POST", body: body, library: library)
     }
 
     func search() async throws -> [ServerAsset] {
@@ -539,10 +570,12 @@ struct LuminaClient: Sendable {
         queryItems: [URLQueryItem] = [],
         method: String,
         body: Data? = nil,
-        timeout: TimeInterval? = nil
+        timeout: TimeInterval? = nil,
+        library: String? = nil
     ) async throws -> T {
         var req = try makeRequest(path: path, queryItems: queryItems, method: method, body: body)
         if let timeout { req.timeoutInterval = timeout }
+        if let library { req.setValue(library, forHTTPHeaderField: "X-Lumina-Library") }
         let (data, response) = try await Self.session.data(for: req)
         try validate(response: response, data: data)
         return try JSONDecoder().decode(T.self, from: data)

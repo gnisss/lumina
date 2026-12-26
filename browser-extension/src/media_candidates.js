@@ -32,26 +32,189 @@
     return match ? { id: match[1], type: match[2]?.toLowerCase(), index: Number(match[3] || 0) } : null;
   }
 
-  // Keep direct media and mixed X posts in the existing image/video collector.
+  // A share sentence can include a short URL, attribution text and a second
+  // link to the app store. Only pass the selected HTTP URL to a resolver.
+  function shareAddress(text) {
+    let first;
+    for (const match of String(text || "").slice(0, 32768).matchAll(/https?:\/\/[^\s<>"`“”‘’《》【】。，、！？；（）\u200b]+/gi)) {
+      const raw = match[0].replace(/[.,!;:'\]}]+$/g, "").replace(/\)+$/, suffix =>
+        match[0].includes("(") ? suffix : "");
+      const clipped = raw.replace(/(?:复制此链接|复制链接|打开抖音|复制后打开|点击链接|打开快手|打开小红书).*$/, "");
+      const url = parseHttpUrl(clipped);
+      if (!url || url.username || url.password || raw.length > 8192) continue;
+      if (shareTarget(url)) return url;
+      first ||= url;
+    }
+    return first || null;
+  }
+
+  // The same routing table runs in the popup, worker and native app.
+  // "post" can contain multiple files. "video" goes to the track merger first.
+  function shareTarget(raw) {
+    const u = parseHttpUrl(raw);
+    if (!u || u.username || u.password || u.port || u.href.length > 4096) return null;
+    const host = u.hostname.replace(/^www\./, "");
+    const path = u.pathname.replace(/\/+$/, "");
+    const param = name => u.searchParams.get(name);
+    function target(site, id, mode, hosts, canVideo = true) {
+      if (!id || !/^[\w:-]+$/.test(id)) return null;
+      const url = new URL(u);
+      url.protocol = "https:";
+      url.hash = "";
+      const source = new URL(url);
+      source.search = "";
+      for (const k of ["v", "p", "mid", "fid", "story_fbid", "fbid", "modal_id", "photoId"]) {
+        if (param(k) && /^[\w:-]+$/.test(param(k))) source.searchParams.set(k, param(k));
+      }
+      return { site, id, mode, hosts, canVideo, url: url.href, source: source.href };
+    }
+    const short = path.match(/^\/(?:a\/|o\/|s\/|t\/)?([\w-]+)$/)?.[1];
+    if (["x.com", "mobile.x.com", "twitter.com", "mobile.twitter.com"].includes(host)) {
+      const x = parseXStatusAddress(u);
+      if (x) return { ...target("X", x.id, x.type === "video" ? "video" : "post",
+        ["x.com", "twitter.com"], x.type !== "photo"), type: x.type || "", index: x.index };
+    }
+    if (["douyin.com", "v.douyin.com", "iesdouyin.com", "m.douyin.com"].includes(host)) {
+      const hosts = ["douyin.com", "iesdouyin.com"];
+      if (host === "v.douyin.com") return target("Douyin", short, "short", hosts);
+      const m = path.match(/^\/(?:share\/)?(video|note|slides)\/(\d+)$/);
+      if (m) return target("Douyin", m[2], m[1] === "video" ? "video" : "post", hosts, m[1] === "video");
+      if (/^\d+$/.test(param("modal_id"))) return target("Douyin", param("modal_id"), "post", hosts);
+    }
+    if (["xiaohongshu.com", "m.xiaohongshu.com", "xhslink.com"].includes(host)) {
+      const hosts = ["xiaohongshu.com", "xhslink.com"];
+      if (host === "xhslink.com") return target("Xiaohongshu", short, "short", hosts);
+      const m = path.match(/^\/(?:explore|discovery\/item|user\/profile\/[\w-]+)\/([a-f\d]{16,32})$/i);
+      if (m) return target("Xiaohongshu", m[1], "post", hosts);
+    }
+    if (["kuaishou.com", "v.kuaishou.com", "m.kuaishou.com", "v.m.kuaishou.com", "v.kuaishou.cn", "gifshow.com", "v.m.gifshow.com", "v.m.chenzhongtech.com"].includes(host)) {
+      const hosts = ["kuaishou.com", "kuaishou.cn", "gifshow.com", "v.m.chenzhongtech.com"];
+      const m = path.match(/^\/(?:short-video|fw\/photo|photo|f|s)\/([\w-]+)$/);
+      if (m) return target("Kuaishou", m[1], "post", hosts, false);
+      if (path === "/fw/photo" && param("photoId")) return target("Kuaishou", param("photoId"), "post", hosts, false);
+      if (host.startsWith("v.")) return target("Kuaishou", short, "short", hosts, false);
+    }
+    if (["weibo.com", "weibo.cn", "m.weibo.cn", "video.weibo.com", "h5.video.weibo.com", "t.cn"].includes(host)) {
+      const hosts = ["weibo.com", "weibo.cn", "t.cn"];
+      if (host === "t.cn") return target("Weibo", short, "short", hosts);
+      const m = path.match(/^\/(?:\d+|detail|status)\/([a-zA-Z\d]+)$/);
+      if (m) return target("Weibo", m[1], "post", hosts);
+      const fid = path.match(/^\/(?:tv\/show|show)\/([\d:]+)$/)?.[1] || (path === "/show" && param("fid"));
+      if (fid) return target("Weibo", fid, "video", hosts);
+    }
+    if (["reddit.com", "old.reddit.com", "new.reddit.com", "m.reddit.com", "redd.it"].includes(host)) {
+      const hosts = ["reddit.com", "redd.it"];
+      const m = path.match(/^\/(?:r\/[\w-]+\/|user\/[\w-]+\/)?(comments|gallery|s)\/([a-z\d]+)(?:\/.*)?$/i);
+      if (host === "redd.it") return target("Reddit", short, "short", hosts);
+      if (m) return target("Reddit", m[2], m[1] === "s" ? "short" : "post", hosts, m[1] !== "gallery");
+    }
+    if (["tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"].includes(host)) {
+      const hosts = ["tiktok.com"];
+      const m = path.match(/^\/@[^/]+\/(video|photo)\/(\d+)$/);
+      if (m) return target("TikTok", m[2], m[1] === "video" ? "video" : "post", hosts, m[1] === "video");
+      if (/^v[mt]\./.test(host) || path.startsWith("/t/")) return target("TikTok", short, "short", hosts);
+    }
+    if (["instagram.com", "m.instagram.com"].includes(host)) {
+      const m = path.match(/^\/(?:[\w.]+\/)?(p|reels?|tv)\/([\w-]+)$/);
+      if (m && !path.startsWith("/share/")) return target("Instagram", m[2], m[1] === "p" ? "post" : "video", ["instagram.com"]);
+      const code = path.match(/^\/share\/(?:p\/|reel\/)?([\w-]+)$/)?.[1];
+      if (code) return target("Instagram", code, "short", ["instagram.com"]);
+    }
+    if (["facebook.com", "m.facebook.com", "web.facebook.com", "fb.watch"].includes(host)) {
+      const hosts = ["facebook.com", "fb.watch"];
+      if (host === "fb.watch") return target("Facebook", short, "video", hosts);
+      const share = path.match(/^\/share\/(?:([prv])\/)?([\w-]+)$/);
+      if (share) return target("Facebook", share[2], "short", hosts);
+      const id = path.match(/^\/(?:reel|[^/]+\/videos(?:\/[^/]+)?)\/(\d+)$/)?.[1]
+        || (["/watch", "/video.php"].includes(path) && param("v"));
+      if (id) return target("Facebook", id, "video", hosts);
+      const post = path.match(/^\/(?:[^/]+|groups\/[^/]+)\/(?:posts|permalink)\/([\w-]+)$/)?.[1]
+        || param("story_fbid") || param("fbid");
+      if (post) return target("Facebook", post, "post", hosts, false);
+    }
+    if (["youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"].includes(host)) {
+      const id = host === "youtu.be" ? short : path === "/watch" ? param("v")
+        : path.match(/^\/(?:shorts|embed|live)\/([\w-]+)$/)?.[1];
+      return target("YouTube", id, "video", ["youtube.com", "youtu.be"]);
+    }
+    if (["bilibili.com", "m.bilibili.com", "b23.tv"].includes(host)) {
+      const id = host === "b23.tv" ? short : path.match(/^\/(?:[^/]+\/)?video\/([\w-]+)$/)?.[1];
+      return target("Bilibili", id, "video", ["bilibili.com", "b23.tv"]);
+    }
+    return null;
+  }
+
   function isPlatformVideo(raw) {
-    const url = parseHttpUrl(raw);
-    if (!url || url.username || url.password || url.port || MEDIA_EXT_RE.test(url.pathname)) return false;
-    const host = url.hostname.replace(/^www\./, "");
-    const path = url.pathname.replace(/\/+$/, "");
-    if (!path) return false;
-    if (isXHost(host)) return parseXStatusAddress(url)?.type === "video";
-    if (["youtube.com", "m.youtube.com", "music.youtube.com"].includes(host)) {
-      return (path === "/watch" && !!url.searchParams.get("v")) || /^\/(shorts|embed|live)\/[^/]+$/.test(path);
+    const t = shareTarget(raw);
+    return !!t && (t.mode === "video" || (t.mode === "short" && ["TikTok", "Facebook"].includes(t.site)));
+  }
+
+  function selectPostMedia(entries, target) {
+    const items = [];
+    for (const entry of entries || []) {
+      if (target.type && (entry.type !== target.type || entry.index !== target.index)) continue;
+      const photo = entry.type === "photo";
+      for (const raw of entry.urls || []) {
+        let url;
+        try { url = new URL(raw); } catch { continue; }
+        if (url.protocol !== "https:" || url.port || url.username || url.password) continue;
+        if (photo ? url.hostname !== "pbs.twimg.com" || !url.pathname.startsWith("/media/")
+          : url.hostname !== "video.twimg.com" || !/\.mp4$/i.test(url.pathname)) continue;
+        const candidates = photo ? getHighResCandidates(url.href) : [url.href];
+        items.push({ media_url: candidates[0], candidate_urls: candidates });
+        break;
+      }
     }
-    if (["youtu.be", "b23.tv", "vm.tiktok.com", "vt.tiktok.com", "fb.watch"].includes(host)) return /^\/[^/]+$/.test(path);
-    if (["bilibili.com", "m.bilibili.com"].includes(host)) return /^\/(?:[^/]+\/)?video\/[^/]+$/.test(path);
-    if (["tiktok.com", "m.tiktok.com"].includes(host)) return /^\/(?:[^/]+\/video|t)\/[^/]+$/.test(path);
-    if (host === "instagram.com") return /^\/(?:reels?|tv|p|[^/]+\/reel)\/[^/]+$/.test(path);
-    if (["facebook.com", "m.facebook.com", "web.facebook.com"].includes(host)) {
-      return /^\/(?:reel|share\/[rv]|[^/]+\/videos)\//.test(path)
-        || (["/watch", "/video.php"].includes(path) && !!url.searchParams.get("v"));
+    return items;
+  }
+
+  // Page scripts run outside the extension trust boundary. Accept only media
+  // on this platform's delivery domains, then rank variants within a slide.
+  const postHosts = {
+    Douyin: ["douyinvod.com", "douyinpic.com", "byteimg.com", "bytecdn.cn", "amemv.com", "aweme.snssdk.com", "douyin.com", "bytegoofy.com", "douyincdn.com", "douyinstatic.com", "zjcdn.com"],
+    Xiaohongshu: ["xhscdn.com", "xhscdn.net", "xiaohongshu.com"],
+    Kuaishou: ["kuaishou.com", "ksyuncdn.com", "kwai.net", "kwai.com", "kwaicdn.com", "ks-cdn.com", "ks-cdn.cn", "ksord.com", "gifshow.com", "kuaishouzt.com", "ksapisrv.com", "yximgs.com", "yxixy.com", "kwaixiaodian.com"],
+    Weibo: ["sinaimg.cn", "weibocdn.com", "weibo.com", "weibo.cn", "sina.com.cn"],
+    Reddit: ["redd.it", "redditmedia.com"],
+    TikTok: ["tiktokcdn.com", "tiktokv.com", "tiktok.com", "tiktokcdn-us.com", "tiktokcdn-eu.com", "ibytedtos.com", "byteoversea.com", "muscdn.com"],
+    Instagram: ["cdninstagram.com", "fbcdn.net"],
+    Facebook: ["fbcdn.net", "facebook.com"],
+    YouTube: ["googlevideo.com"],
+    Bilibili: ["bilivideo.com", "bilivideo.cn", "bilibili.com"],
+  };
+
+  function postItems(target, entries) {
+    if (target.site === "X") return selectPostMedia(entries, target).map(item => ({
+      ...item, type: isLikelyDirectVideoUrl(item.media_url) ? "video" : "image",
+    }));
+    const result = [], seen = new Set();
+    for (const entry of Array.isArray(entries) ? entries.slice(0, 100) : []) {
+      if (!["image", "video"].includes(entry?.type) || !Array.isArray(entry.urls)) continue;
+      const photo = entry.type === "image";
+      if (photo && target.mode === "video") continue;
+      const candidates = new Set();
+      for (const raw of entry.urls.slice(0, 10)) {
+        if (typeof raw !== "string" || raw.length > 8192) continue;
+        const u = parseHttpUrl(raw);
+        if (!u || u.port || u.username || u.password || !postHosts[target.site]?.some(h => isHost(u.hostname, h))) continue;
+        if (shareTarget(u) || /(?:avatar|userpic|profile_pic|profile_images|emoji|favicon)/i.test(u.pathname)) continue;
+        if (photo ? VIDEO_EXT_RE.test(u.pathname) : IMAGE_EXT_RE.test(u.pathname)) continue;
+        if (!photo && (/\.(?:m4s|ts|mpd)$/i.test(u.pathname) || /[?&](?:bytestart|byteend|range)=/i.test(u.search))) continue;
+        u.protocol = "https:";
+        if (photo && u.hostname === "preview.redd.it" && /\.\w+$/.test(u.pathname)) candidates.add("https://i.redd.it" + u.pathname);
+        if (photo) {
+          for (const variant of getHighResCandidates(u.href)) {
+            const other = parseHttpUrl(variant);
+            if (other?.origin === u.origin) candidates.add(variant);
+          }
+        } else candidates.add(u.href);
+      }
+      const links = [...candidates].slice(0, 10);
+      if (!links.length || links.some(url => seen.has(url))) continue;
+      links.forEach(url => seen.add(url));
+      result.push({ media_url: links[0], candidate_urls: links, type: entry.type });
     }
-    return false;
+    return result;
   }
 
   const sites = {
@@ -176,6 +339,8 @@
     const format = u.searchParams.get("format") || u.searchParams.get("fm") || u.searchParams.get("filetype") || u.searchParams.get("mime");
     if (format && /^(jpe?g|png|webp|avif|gif|bmp|tiff?|svg|mp4|m4v|mov|webm|mkv|avi|m3u8|mpd|ts)$/i.test(format)) return false;
     if (isKnownMediaHost(u.hostname)) return false;
+    if (/(?:\/play\/|\/video\/|\/tos-)/.test(u.pathname)
+        && Object.values(postHosts).some(domains => domains.some(d => isHost(u.hostname, d))) && !shareTarget(u)) return false;
     const path = decodedPath(u).toLowerCase();
     return /\/(?:pin|post|status|article|articles|search|explore|profile|profiles|user|users|question|questions|video|videos|watch|reel|reels|shorts|thread|threads)(?:\/|$)/.test(path)
       || path === "/"
@@ -198,7 +363,7 @@
         && parsed.origin === page.origin
         && parsed.pathname === page.pathname
         && parsed.search === page.search
-        && !isLikelyDirectImageUrl(parsed)
+        && !isLikelyDirectMediaUrl(parsed)
       ) continue;
       if (isLikelyPageUrl(parsed)) continue;
       (isLikelyDirectMediaUrl(parsed) ? direct : generic).push(value);
@@ -406,6 +571,10 @@
     isXHost,
     parseXStatusAddress,
     isPlatformVideo,
+    shareAddress,
+    shareTarget,
+    selectPostMedia,
+    postItems,
     isHttpUrl,
     isLikelyDirectImageUrl,
     isLikelyDirectVideoUrl,

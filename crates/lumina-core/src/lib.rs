@@ -50,12 +50,61 @@ pub struct LuminaLibrary {
     source_signature: LibrarySourceSignature,
     change_cursor: u64,
     generation: Ulid,
+    checkpoint_key: Option<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Checkpoint {
+    library: String,
+    signature: LibrarySourceSignature,
+    anchor: [u8; 28],
 }
 
 struct UndoFrame {
     agent_batch: Option<String>,
     record: UndoRecord,
     applied: Vec<AssetMetadata>,
+}
+
+/// Each connected MCP client owns its history, even when sharing the App's index.
+#[derive(Default)]
+pub struct SessionHistory(Vec<UndoFrame>);
+
+impl SessionHistory {
+    pub fn latest(&self) -> Option<&UndoRecord> {
+        self.0.last().map(|f| &f.record)
+    }
+
+    pub fn apply(
+        &mut self,
+        lib: &mut LuminaLibrary,
+        proposal: &ChangeProposal,
+    ) -> Result<&UndoRecord> {
+        let frame = lib.commit_changes(proposal, false)?;
+        push_frame(&mut self.0, frame);
+        Ok(&self.0.last().expect("just pushed").record)
+    }
+
+    pub fn undo(
+        &mut self,
+        lib: &LuminaLibrary,
+        expected: Option<&str>,
+    ) -> Result<Option<UndoRecord>> {
+        if expected.is_some() && self.latest().map(|r| r.batch_id.as_str()) != expected {
+            bail!("撤销编号与本会话最近一次修改不符");
+        }
+        if let Some(frame) = self.0.last() {
+            lib.restore_frame(frame)?;
+        }
+        Ok(self.0.pop().map(|f| f.record))
+    }
+}
+
+fn push_frame(stack: &mut Vec<UndoFrame>, frame: UndoFrame) {
+    stack.push(frame);
+    if stack.len() > MAX_UNDO_DEPTH {
+        stack.drain(..stack.len() - MAX_UNDO_DEPTH);
+    }
 }
 
 impl LuminaLibrary {
@@ -73,22 +122,89 @@ impl LuminaLibrary {
     }
 
     fn from_storage(storage: LibraryStorage) -> Result<Self> {
+        Self::load(storage, None)
+    }
+
+    /// Standalone MCP only. Keep this disposable index separate from the App
+    /// and from any other library configured to use the same cache directory.
+    pub fn open_mcp_cached(root: PathBuf, cache: PathBuf) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        let canonical = root.canonicalize()?;
+        let key = format!(
+            "{:x}",
+            Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+        );
+        let storage = LibraryStorage::open_with_cache(root, cache.join(format!("mcp-{key}")))?;
+        Self::load(storage, Some(key))
+    }
+
+    fn load(storage: LibraryStorage, checkpoint_key: Option<String>) -> Result<Self> {
         let _writer = storage.lock_writes()?;
         let index = LibraryIndex::open(&storage.db_path())?;
-        let items = storage.scan_all_metadata()?;
-        index.refresh(&items)?;
-        let source_signature = storage.source_signature()?;
-        let change_cursor = storage.changes_len()?;
-        let library = Self {
+        let saved = if let Some(key) = &checkpoint_key {
+            let now = storage.source_signature()?;
+            index
+                .checkpoint()?
+                .and_then(|s| serde_json::from_str::<Checkpoint>(&s).ok())
+                .filter(|c| {
+                    c.library == *key
+                        && c.signature.changes_size >= 28
+                        && c.signature.changes_size % 28 == 0
+                        && c.signature.changes_size <= now.changes_size
+                        && storage.journal_anchor(c.signature.changes_size).ok() == Some(c.anchor)
+                })
+        } else {
+            None
+        };
+        let mut library = Self {
             storage,
             index,
             vectors: VectorIndex::default(),
             undo_stack: Vec::new(),
-            source_signature,
-            change_cursor,
+            source_signature: LibrarySourceSignature::default(),
+            change_cursor: 0,
             generation: Ulid::new(),
+            checkpoint_key,
         };
+        if let Some(saved) = saved {
+            library.source_signature = saved.signature;
+            library.change_cursor = saved.signature.changes_size;
+            if library.storage.source_signature()? == saved.signature {
+                return Ok(library);
+            }
+            library.refresh_locked(false)?;
+        } else {
+            if library.checkpoint_key.is_some() {
+                library.index.set_checkpoint(None)?;
+            }
+            let items = library.storage.scan_all_metadata()?;
+            library.index.refresh(&items)?;
+            library.source_signature = library.storage.source_signature()?;
+            library.change_cursor = library.source_signature.changes_size;
+        }
+        library.save_checkpoint()?;
         Ok(library)
+    }
+
+    fn save_checkpoint(&self) -> Result<()> {
+        let Some(key) = &self.checkpoint_key else {
+            return Ok(());
+        };
+        if self.change_cursor < 28
+            || self.change_cursor % 28 != 0
+            || self.change_cursor != self.source_signature.changes_size
+        {
+            return self.index.set_checkpoint(None);
+        }
+        let Ok(anchor) = self.storage.journal_anchor(self.change_cursor) else {
+            return self.index.set_checkpoint(None);
+        };
+        self.index
+            .set_checkpoint(Some(&serde_json::to_string(&Checkpoint {
+                library: key.clone(),
+                signature: self.source_signature,
+                anchor,
+            })?))
     }
 
     /// Rebuilds the SQLite cache from `metadata.json` files (the source of truth).
@@ -99,6 +215,7 @@ impl LuminaLibrary {
         self.source_signature = self.storage.source_signature()?;
         self.change_cursor = self.storage.changes_len()?;
         self.generation = Ulid::new();
+        self.save_checkpoint()?;
         Ok(items.len())
     }
 
@@ -112,7 +229,9 @@ impl LuminaLibrary {
             return Ok(false);
         }
         let _writer = self.storage.lock_writes()?;
-        self.refresh_locked(false)
+        let changed = self.refresh_locked(false)?;
+        self.save_checkpoint()?;
+        Ok(changed)
     }
 
     // Import preparation itself creates an unpublished directory. While publishing,
@@ -565,6 +684,13 @@ impl LuminaLibrary {
     }
 
     fn apply_changes(&mut self, proposal: &ChangeProposal, automatic: bool) -> Result<UndoRecord> {
+        let frame = self.commit_changes(proposal, automatic)?;
+        let record = frame.record.clone();
+        push_frame(&mut self.undo_stack, frame);
+        Ok(record)
+    }
+
+    fn commit_changes(&mut self, proposal: &ChangeProposal, automatic: bool) -> Result<UndoFrame> {
         if proposal.patches.is_empty() {
             bail!("proposal {} contains no patches", proposal.proposal_id);
         }
@@ -614,12 +740,11 @@ impl LuminaLibrary {
             applied_at: Utc::now(),
             previous_states: originals,
         };
-        self.push_undo(UndoFrame {
-            record: record.clone(),
+        Ok(UndoFrame {
+            record,
             applied: updated,
             agent_batch: None,
-        });
-        Ok(record)
+        })
     }
 
     fn apply_with_folder(&self, meta: &mut AssetMetadata, patch: &AssetPatch) -> Result<()> {
@@ -678,21 +803,16 @@ impl LuminaLibrary {
                 applied_at: Utc::now(),
                 previous_states: vec![current],
             };
-            self.push_undo(UndoFrame {
-                record,
-                applied: vec![next.clone()],
-                agent_batch: Some(batch.to_owned()),
-            });
+            push_frame(
+                &mut self.undo_stack,
+                UndoFrame {
+                    record,
+                    applied: vec![next.clone()],
+                    agent_batch: Some(batch.to_owned()),
+                },
+            );
         }
         Ok((next, true))
-    }
-
-    fn push_undo(&mut self, frame: UndoFrame) {
-        self.undo_stack.push(frame);
-        if self.undo_stack.len() > MAX_UNDO_DEPTH {
-            let overflow = self.undo_stack.len() - MAX_UNDO_DEPTH;
-            self.undo_stack.drain(..overflow);
-        }
     }
 
     /// Reverts the most recent applied Agent proposal.
@@ -700,6 +820,11 @@ impl LuminaLibrary {
         let Some(frame) = self.undo_stack.last() else {
             return Ok(None);
         };
+        self.restore_frame(frame)?;
+        Ok(self.undo_stack.pop().map(|frame| frame.record.summary))
+    }
+
+    fn restore_frame(&self, frame: &UndoFrame) -> Result<()> {
         let _writer = self.storage.lock_writes()?;
         let mut current = Vec::new();
         let mut restored = Vec::new();
@@ -730,8 +855,7 @@ impl LuminaLibrary {
             meta.modified_at = Utc::now();
             restored.push(meta);
         }
-        self.persist_batch(&current, &restored, None)?;
-        Ok(self.undo_stack.pop().map(|frame| frame.record.summary))
+        self.persist_batch(&current, &restored, None)
     }
 }
 

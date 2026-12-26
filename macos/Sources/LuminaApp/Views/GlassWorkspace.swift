@@ -103,6 +103,10 @@ struct WorkspaceHeader: View {
             if !review {
                 HStack(spacing: 1) {
                     GlassIcon(name: "plus", label: "导入素材") { store.importLocalFiles() }
+                    GlassIcon(name: "link", label: "从分享链接采集  ⌘L", active: store.showShare) {
+                        store.showShare.toggle()
+                    }
+                    .popover(isPresented: $store.showShare, arrowEdge: .bottom) { ShareImportPanel() }
                     GlassIcon(name: "arrow.clockwise", label: "刷新素材库") {
                         Task { await store.refreshLibrary() }
                     }

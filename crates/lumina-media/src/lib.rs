@@ -10,7 +10,7 @@ use lumina_core::models::{AssetMetadata, MediaKind};
 use lumina_core::storage::LibraryStorage;
 
 const THUMB_MAX: u32 = 640;
-const SPRITE_FRAMES: u32 = 10;
+pub const SPRITE_FRAMES: u32 = 10;
 const TOP_COLORS: usize = 5;
 
 fn decode_oriented(path: &Path) -> Result<DynamicImage> {

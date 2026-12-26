@@ -107,6 +107,69 @@ function readPageVideo(expected) {
   return [...links].slice(0, 32);
 }
 
+// For share links, never fall through to the whole-page scanner. Resolve a
+// single work, and keep the user's own tabs untouched.
+async function findSharedPost(address, retry) {
+  const initial = media.shareTarget(address);
+  if (!initial || initial.site === "X") throw new Error("请粘贴单条作品的完整分享链接");
+  let target = initial;
+  let temporary;
+  let abandoned = false;
+  let queried = false;
+  const same = info => info?.site === target.site && (target.mode === "short" || info.id === target.id);
+  async function read(tab) {
+    const info = media.shareTarget(tab.url);
+    if (!same(info) || info.mode === "short") return null;
+    if (target.mode === "short") target = info;
+    if (target.mode === "video" && !retry) return { target, items: [] };
+    const [frame] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id }, world: "MAIN", func: globalThis.__LuminaReadPost,
+      args: [tab.url, target.site, target.id, target.mode, !queried],
+    });
+    if (frame?.result) queried = true;
+    const items = media.postItems(target, frame?.result?.items);
+    if (items.length || frame?.result?.video) return { target, items };
+    return null;
+  }
+  try {
+    if (target.mode !== "short") {
+      const tabs = (await chrome.tabs.query({})).filter(tab => tab.id != null && same(media.shareTarget(tab.url)));
+      for (const tab of tabs) {
+        const result = await read(tab).catch(() => null);
+        if (result) return result;
+      }
+      if (tabs.length) return { target, items: [] };
+    }
+    temporary = await chrome.tabs.create({ active: false, url: initial.url });
+    const until = Date.now() + 16000;
+    while (Date.now() < until) {
+      await new Promise(resolve => setTimeout(resolve, 550));
+      const tab = await chrome.tabs.get(temporary.id);
+      if (tab.active) { abandoned = true; break; }
+      if (tab.pendingUrl || !tab.url || tab.url === "about:blank") continue;
+      const info = media.shareTarget(tab.url);
+      if (!same(info)) {
+        if (info || !initial.hosts.some(h => media.isHost(new URL(tab.url).hostname, h))) { abandoned = true; break; }
+        continue;
+      }
+      if (info.mode === "short") continue;
+      const result = await read(tab).catch(() => null);
+      if (result) return result;
+    }
+    if (target.mode === "short") throw new Error("未能展开短链接，请打开原帖后粘贴地址栏中的完整链接");
+    return { target, items: [] };
+  } finally {
+    if (temporary && !abandoned) {
+      const tab = await chrome.tabs.get(temporary.id).catch(() => null);
+      const address = tab?.pendingUrl || tab?.url;
+      const current = media.shareTarget(address);
+      if (tab && !tab.active && (address === initial.url || same(current))) {
+        await chrome.tabs.remove(temporary.id).catch(() => {});
+      }
+    }
+  }
+}
+
 async function findPageMedia(pageUrl, retryOriginal) {
   if (!/^https?:\/\//i.test(String(pageUrl || ""))) return { ok: false, items: [], urls: [] };
   const target = media.parseXStatusAddress(pageUrl);
@@ -339,8 +402,9 @@ function isXDownload(raw) {
 async function uploadBrowserCandidate(candidate, payload, cfg) {
   const pageUrl = payload.source_url || payload.page_url || "";
   const xCdn = isXDownload(candidate);
+  const shared = media.shareTarget(pageUrl);
   const response = await fetch(candidate, {
-    credentials: xCdn ? "omit" : "include",
+    credentials: xCdn || shared ? "omit" : "include",
     referrer: /^https?:\/\//i.test(pageUrl) ? pageUrl : undefined,
     headers: { Accept: "image/*,video/*,*/*;q=0.8" },
     signal: AbortSignal.timeout(xCdn ? 120_000 : BROWSER_DOWNLOAD_TIMEOUT_MS),
@@ -419,7 +483,7 @@ async function ingestToLumina({ candidate_urls, media_url, fallback_url, ...payl
   } catch (error) {
     const message = String(error?.message || "");
     if (browserFailure && error.status === 502) throw browserFailure;
-    if (isXPage || browserFailure || !/Unsupported media response|HTML instead of media|All candidate URLs failed|HTTP (?:400|404|415|422|500|502|503|504)/i.test(message)) {
+    if (isXPage || browserFailure || !/Unsupported media response|HTML instead of media|Upstream error|Download failed|All candidate URLs failed|HTTP (?:400|404|415|422|500|502|503|504)/i.test(message)) {
       throw error;
     }
     let lastError = error;
@@ -469,9 +533,23 @@ chrome.runtime.onInstalled.addListener(() => {
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== MENU_ID) return;
   const pageUrl = info.pageUrl || tab?.url || "";
-  if (info.mediaType === "video" && media.isPlatformVideo(pageUrl) && !/^https?:/i.test(info.srcUrl || "")) {
+  const post = media.shareTarget(pageUrl);
+  if (info.mediaType === "video" && post && !/^https?:/i.test(info.srcUrl || "")) {
     try {
-      await startVideo(await getConfig(), pageUrl);
+      const cfg = await getConfig();
+      if (post.mode === "post" && post.site !== "X") {
+        const result = await findSharedPost(pageUrl, true);
+        const videos = result.items.filter(item => item.type === "video");
+        if (videos.length > 1) throw new Error("帖子包含多个视频，请用采集器粘贴分享链接采集整帖");
+        if (videos.length && (!post.canVideo || result.items.length > 1)) {
+          const data = await ingestToLumina({ ...videos[0], source_url: post.source,
+            page_url: post.source, site: post.site }, cfg);
+          await notifyTab(tab?.id, data.status === "duplicate" ? "已跳过重复视频" : "视频已保存到素材库");
+          return;
+        }
+        if (!post.canVideo) throw new Error("未读取到视频，请打开原帖后重试");
+      }
+      await startVideo(cfg, post.source);
       await notifyTab(tab?.id, "视频已开始后台采集，可在插件中查看进度");
     } catch (error) {
       await notifyTab(tab?.id, error.message, true);
@@ -488,8 +566,8 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     const data = await ingestToLumina({
       media_url: candidates[0],
       candidate_urls: candidates,
-      source_url: pageUrl,
-      page_url: pageUrl,
+      source_url: post?.source || pageUrl,
+      page_url: post?.source || pageUrl,
       page_title: tab?.title || "",
       site: media.siteTag(new URL(pageUrl || info.srcUrl).hostname) || "Web",
     });
@@ -513,6 +591,9 @@ async function startVideo(cfg, url) {
 }
 
 async function respond(msg) {
+  if (msg.type === "LUMINA_FIND_POST") {
+    return { ok: true, ...await findSharedPost(msg.url, msg.retry === true) };
+  }
   if (msg.type === "LUMINA_SCAN_ALL_FRAMES") {
     return scanAllFrames(msg.tabId);
   }
@@ -544,8 +625,8 @@ async function respond(msg) {
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg?.type === "LUMINA_PAIR" && _sender.url !== chrome.runtime.getURL("popup/popup.html")) return;
-  if (!["LUMINA_PAIR", "LUMINA_VIDEO_START", "LUMINA_VIDEO_STATUS", "LUMINA_INGEST", "LUMINA_HEALTH", "LUMINA_LIST_FOLDERS", "LUMINA_FIND_PAGE_MEDIA", "LUMINA_SCAN_ALL_FRAMES"].includes(msg?.type)) return;
+  if (["LUMINA_PAIR", "LUMINA_FIND_POST"].includes(msg?.type) && _sender.url !== chrome.runtime.getURL("popup/popup.html")) return;
+  if (!["LUMINA_PAIR", "LUMINA_FIND_POST", "LUMINA_VIDEO_START", "LUMINA_VIDEO_STATUS", "LUMINA_INGEST", "LUMINA_HEALTH", "LUMINA_LIST_FOLDERS", "LUMINA_FIND_PAGE_MEDIA", "LUMINA_SCAN_ALL_FRAMES"].includes(msg?.type)) return;
   respond(msg).then(sendResponse, err => {
     const reason = err.pairing ? "pairing" : err.changed || err.status === 409 ? "changed" : err.uncertain ? "uncertain" : err.status === 401 ? "unauthorized"
       : err.status ? "http_" + err.status : "offline";
@@ -553,3 +634,108 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   });
   return true;
 });
+
+// Only the paired native host can originate App requests. This channel is
+// separate from onMessage, so an injected script cannot trigger a download.
+let appPort;
+let appListening = false;
+async function handleAppRequest(request) {
+  const cfg = await getConfig();
+  if (!cfg.followApp || !cfg.libraryID || cfg.libraryID !== request.libraryID ||
+      cfg.rootHash !== request.library) throw changed();
+  const address = media.shareAddress(request.url);
+  if (!address) throw new Error("分享地址无效");
+  const target = media.shareTarget(address);
+  if (request.action === "plan") {
+    if (target) return { ok: true, target };
+    if (!media.isLikelyDirectMediaUrl(address)) return { ok: false };
+    const source = new URL(address);
+    source.search = ""; source.hash = "";
+    const links = media.getHighResCandidates(address.href).slice(0, 10);
+    return { ok: true, target: { site: media.siteTag(address.hostname), id: "", mode: "direct",
+      hosts: [], canVideo: false, url: address.href, source: source.href,
+      direct: [{ media_url: links[0], candidate_urls: links }] } };
+  }
+  if (address.href !== request.url) throw new Error("分享地址无效");
+  if (request.action === "resolve") {
+    if (!target) return { ok: false };
+    if (target.site === "X") {
+      const found = await findPageMedia(target.url, true);
+      const items = found.items.map(item => ({
+        ...item, type: media.isLikelyDirectVideoUrl(item.media_url) ? "video" : "image",
+      }));
+      return { ok: true, target, items };
+    }
+    const found = await findSharedPost(target.url, Boolean(request.retry));
+    return { ok: true, target: found.target, items: found.items };
+  }
+  if (request.action !== "save" || !request.clip) return { ok: false };
+  const clip = request.clip;
+  const candidates = clip.candidate_urls;
+  if (!Array.isArray(candidates) || !candidates.length || candidates.length > 10 ||
+      clip.media_url !== candidates[0]) throw new Error("作品附件无效");
+  // Recheck the platform and delivery host before using browser networking.
+  if (target?.site === "X") {
+    if (!candidates.every(isXDownload) || (target.type === "photo" && clip.type !== "image") ||
+        (target.type === "video" && clip.type !== "video")) throw new Error("X 附件不匹配");
+  } else if (target) {
+    const checked = media.postItems(target, [{ type: clip.type, urls: candidates }]);
+    if (!checked.length || !candidates.every(url => checked[0].candidate_urls.includes(url))) {
+      throw new Error("作品附件与平台不匹配");
+    }
+  } else {
+    const direct = media.getHighResCandidates(address.href);
+    if (!media.isLikelyDirectMediaUrl(address) || !candidates.every(url => direct.includes(url))) {
+      throw new Error("媒体直链无效");
+    }
+  }
+  const source = new URL(target?.source || address);
+  if (!target) { source.hash = ""; source.search = ""; }
+  const data = await ingestToLumina({
+    candidate_urls: candidates, media_url: clip.media_url, site: target?.site || media.siteTag(address.hostname),
+    source_url: source.href, page_url: source.href, auto_tag: Boolean(request.autoTag),
+  }, { ...cfg, defaultFolder: request.folder || "" });
+  const { id, filename, status, duplicate_of } = data;
+  return { ok: true, data: { id, filename, status, duplicate_of } };
+}
+
+function updateAppListener(enabled) {
+  appListening = Boolean(enabled);
+  if (!appListening) {
+    const previous = appPort;
+    appPort = undefined;
+    previous?.disconnect();
+    return;
+  }
+  if (appPort || !chrome.runtime.connectNative) return;
+  const port = chrome.runtime.connectNative("com.lumina.collector");
+  appPort = port;
+  port.onDisconnect.addListener(() => {
+    void chrome.runtime.lastError;
+    if (appPort === port) appPort = undefined;
+  });
+  port.onMessage.addListener(async request => {
+    if (appPort !== port || !request?.action) return;
+    let response;
+    try {
+      response = await handleAppRequest(request);
+      if (new TextEncoder().encode(JSON.stringify(response)).length > 990000) response = { ok: false };
+    } catch (error) {
+      const message = String(error?.message || "");
+      response = { ok: false, uncertain: Boolean(error.uncertain), status: error.status,
+        changed: Boolean(error.changed), error: message.includes("://") ? "平台未返回可用媒体" : message.slice(0, 256) };
+    }
+    try { port.postMessage(response); } catch { /* browser is closing */ }
+  });
+  port.postMessage({ action: "listen" });
+}
+
+if (chrome.runtime.connectNative) {
+  chrome.storage.local.get({ followApp: false }).then(s => updateAppListener(s.followApp));
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && changes.followApp) updateAppListener(changes.followApp.newValue);
+  });
+  chrome.tabs.onActivated.addListener(() => {
+    if (appListening && !appPort) updateAppListener(true);
+  });
+}

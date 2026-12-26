@@ -125,6 +125,12 @@ def artifact(path):
                         else:
                             if name.endswith("/MacOS/lumina-server"):
                                 data = data.replace(b"appro" b"@openssl.org", b"")
+                                # Rust packs public_error's two redaction prefixes and
+                                # diagnostics together. Restore the string boundary only
+                                # for this exact sequence, not for arbitrary user paths.
+                                prefix = "再重试。/Volumes//Users/".encode()
+                                message = "素材库读写失败，请检查共享连接、文件和访问权限".encode()
+                                data = data.replace(prefix + message, prefix + b"\n" + message)
                             scan(data, name)
             finally:
                 subprocess.run(["hdiutil", "detach", mount], check=True, stdout=subprocess.DEVNULL)

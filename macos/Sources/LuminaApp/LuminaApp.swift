@@ -61,6 +61,10 @@ struct LuminaApp: App {
                 }
                 .keyboardShortcut("i", modifiers: .command)
 
+                Button("从分享链接采集…") { store.showShare = true }
+                    .keyboardShortcut("l", modifiers: .command)
+                    .disabled(store.previewAssetID != nil || store.showConnectionSheet || store.showNewFolderSheet)
+
                 Button("新建文件夹...") {
                     store.requestNewFolder()
                 }

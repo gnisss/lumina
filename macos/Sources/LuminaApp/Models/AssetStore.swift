@@ -460,6 +460,8 @@ final class AssetStore {
     var activeAgentModel: String = ""
     var statusBanner: String?
     var showActivity = false
+    var showShare = false
+    var shareDraft = ""
     var activity: [LibraryActivity] = []
     var notice: LibraryActivity?
     var migrationProgress: Double?
@@ -1084,6 +1086,8 @@ final class AssetStore {
             activity.removeAll()
             notice = nil
             showActivity = false
+            showShare = false
+            shareDraft = ""
             drafts = NoteDrafts()
             clearPreviews(Set(assets.map(\.id)))
             clearSelection()
@@ -1871,6 +1875,14 @@ final class AssetStore {
         enqueueImport(count: files.count, folder: folder) { .file(files[$0], preserve: preserveOriginal) }
     }
 
+    func collectShare(autoTag: Bool) {
+        let text = shareDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isConnected, !stopAfterCurrent, !text.isEmpty else { return }
+        showShare = false
+        shareDraft = ""
+        enqueueImport(count: 1, folder: activeImportFolder) { _ in .share(text, autoTag: autoTag) }
+    }
+
     func importDrops(_ drops: [MediaDrop], folder: String?) {
         enqueueImport(count: drops.count, folder: folder) { try await drops[$0].resolve() }
     }
@@ -1938,6 +1950,7 @@ final class AssetStore {
                     switch item {
                     case .file(let url, _), .link(let url): name = url.lastPathComponent
                     case .bytes(_, let filename): name = filename
+                    case .share: name = "分享链接"
                     }
                     if !name.isEmpty { itemName = name }
                     importProgressLabel = "导入 \(index + 1)/\(count) · \(name)"
@@ -1948,27 +1961,44 @@ final class AssetStore {
                             if next > current { self.importProgress = next }
                         }
                     }
-                    let result: LuminaClient.ImportEnvelope
+                    let results: [LuminaClient.ImportEnvelope]
                     switch item {
                     case .file(let url, let preserve):
                         let scoped = url.startAccessingSecurityScopedResource()
                         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                         if remote != nil || !preserve {
-                            result = try await target.upload(url, folder: folder, progress: progress)
+                            results = [try await target.upload(url, folder: folder, progress: progress)]
                         } else {
-                            result = try await target.importLocal(path: url.path, folder: folder, preserveOriginal: true)
+                            results = [try await target.importLocal(path: url.path, folder: folder, preserveOriginal: true)]
                         }
                     case .link(let url):
-                        result = try await target.ingestRemote(mediaURL: url, sourceURL: url, pageURL: url, folder: folder)
+                        results = [try await target.ingestRemote(mediaURL: url, sourceURL: url, pageURL: url, folder: folder)]
                     case .bytes(let data, let filename):
-                        result = try await target.upload(data: data, filename: filename, folder: folder, progress: progress)
+                        results = [try await target.upload(data: data, filename: filename, folder: folder, progress: progress)]
+                    case .share(let text, let autoTag):
+                        guard let verifiedRoot else { throw ConnectionFailure("请先连接素材库") }
+                        let collector = try ShareCollector(client: target, root: verifiedRoot, folder: folder, autoTag: autoTag)
+                        do {
+                            let batch = try await collector.collect(text) { label, ratio in
+                                self.importProgressLabel = label
+                                self.importProgress = ratio
+                            } stop: { self.stopAfterCurrent || self.libraryRoot != root }
+                            results = batch.saved
+                            errors.append(contentsOf: batch.failures)
+                            if !batch.failures.isEmpty && shareDraft.isEmpty { shareDraft = text }
+                        } catch {
+                            if shareDraft.isEmpty { shareDraft = text }
+                            throw error
+                        }
                     }
-                    if result.status == "duplicate" {
-                        duplicates += 1
-                        lastDuplicate = result.duplicateOf ?? result.id
-                    } else {
-                        imported += 1
-                        saved.append(result.id)
+                    for result in results {
+                        if result.status == "duplicate" {
+                            duplicates += 1
+                            lastDuplicate = result.duplicateOf ?? result.id
+                        } else {
+                            imported += 1
+                            saved.append(result.id)
+                        }
                     }
                 } catch { errors.append("\(itemName) · \(error.localizedDescription)") }
                 importProgress = Double(index + 1) / Double(count)

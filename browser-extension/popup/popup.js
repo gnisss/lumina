@@ -300,10 +300,10 @@ function explainManualMediaError(message) {
     return "未能从 X 获取该素材。请打开对应帖子，确认图片或视频可查看后重试，或粘贴媒体直链。";
   }
   if (/不支持的媒体链接|仅支持 http\/https|Unsupported media response/i.test(text)) {
-    return "这不是可直接下载的媒体地址。请粘贴图片、视频直链或完整的 X 帖子地址。";
+    return "这不是可直接下载的媒体地址。请粘贴图片、视频直链或单条作品的分享链接。";
   }
   if (/blob:/i.test(text)) {
-    return "这是浏览器临时 blob 地址，无法直接采集。请粘贴原始图片/视频地址，或使用当前 X 帖子地址解析。";
+    return "这是浏览器临时 blob 地址，无法直接采集。请粘贴原始图片/视频地址，或使用当前作品的分享链接。";
   }
   return text || "素材保存失败";
 }
@@ -493,8 +493,8 @@ async function collectManual(resume = null) {
 
   let videoUrl;
   try {
-    videoUrl = new URL(rawUrl);
-    if (!/^https?:$/.test(videoUrl.protocol)) throw new Error("仅支持 http 或 https 地址");
+    videoUrl = globalThis.__LuminaMedia.shareAddress(rawUrl);
+    if (!videoUrl) throw new Error("请粘贴含有 http 或 https 链接的分享文案");
   } catch (error) {
     setVideoResult(error.message || "视频地址无效", true);
     input.focus();
@@ -504,25 +504,41 @@ async function collectManual(resume = null) {
   setCollecting(true);
   input.readOnly = true;
   const isPost = globalThis.__LuminaMedia.parseXStatusAddress(videoUrl);
+  const plan = globalThis.__LuminaMedia.shareTarget(videoUrl);
+  let shared = !isPost && plan;
+  if (isPost && plan) videoUrl = new URL(plan.source);
   setVideoResult(isPost ? "正在读取 X 帖子，请保持弹窗打开…" : "正在解析并保存图片/视频...");
   let failedTask;
   let fallbackReason;
   try {
     const media = globalThis.__LuminaMedia;
-    const platform = media.isPlatformVideo(videoUrl);
+    const readShared = async retry => {
+      setVideoResult("正在读取分享作品，请保持弹窗打开…");
+      const response = await chrome.runtime.sendMessage({ type: "LUMINA_FIND_POST", url: shared.url, retry });
+      if (!response?.ok) throw new Error(response?.error || "无法读取原帖，请在浏览器中打开作品后重试");
+      shared = response.target;
+      videoUrl = new URL(shared.url);
+      return response.items.map(item => ({
+        ...item, source_url: shared.source, page_url: shared.source, site: shared.site,
+      }));
+    };
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     // Bare X posts may have multiple photos and videos. Resolve those first.
-    let items = !platform && !resume ? await resolveManualMediaItems(videoUrl, tab) : null;
+    let items = null;
+    if (!resume && shared && shared.mode !== "video") items = await readShared(false);
+    const platform = shared ? shared.canVideo && (!items?.length || (items.length === 1 && items[0].type === "video"))
+      : media.isPlatformVideo(videoUrl);
+    if (!shared && !resume && !platform) items = await resolveManualMediaItems(videoUrl, tab);
     const unresolvedPost = isPost && !isPost.type && items?.[0]?.media_url === videoUrl.href;
     if (platform || unresolvedPost || resume) {
       showProgress({ stage: "resolving" });
       let task = resume;
       let reason = "请更新 Lumina App 至 0.2.0 或更高版本";
       if (!task) {
-        const start = await chrome.runtime.sendMessage({ type: "LUMINA_VIDEO_START", libraryID: activeTarget?.libraryID, url: videoUrl.href });
+        const start = await chrome.runtime.sendMessage({ type: "LUMINA_VIDEO_START", libraryID: activeTarget?.libraryID, url: shared?.source || videoUrl.href });
         if (start?.ok) task = start.task;
         else if (start?.reason === "uncertain") return setVideoResult(start.error);
-        else if (start?.reason !== "http_404") throw new Error(start?.error || "无法启动视频任务");
+        else if (start?.reason !== "http_404" && !(items?.length && start?.reason === "http_400")) throw new Error(start?.error || "无法启动视频任务");
       }
       if (task) {
         const result = await followVideo(task);
@@ -537,22 +553,31 @@ async function collectManual(resume = null) {
       }
       videoProgress.hidden = true;
       setVideoResult("正在从原页查找视频，请保持弹窗打开…");
-      if (!items || (task && unresolvedPost)) {
-        items = await resolveManualMediaItems(videoUrl, tab, Boolean(task));
-      }
-      // A page scan can include posters, ads, unrelated clips and audio segments.
-      // Fall back only to an unambiguous video, never a cover or a whole feed.
-      const videos = videoCandidates(items);
-      if (videos.length === 1) items = videos;
-      else if (isPost?.type === "video" && items.length === 1 && items[0].media_url === videoUrl.href) {
-        // Only the exact original post can reach the legacy resolver. Never substitute a poster.
-        if (task) fallbackReason = reason;
-        setVideoResult("正在用原帖地址重新解析…");
-      } else if (!(isPost && !isPost.type && !task)) {
-        throw new Error(videos.length > 1 ? "原页有多个视频，无法确定目标。请粘贴单条视频链接。" : reason);
+      if (shared) {
+        // Explicit post readers already group variants and reject posters.
+        // Retain a resolved video as a fallback if the track merger failed.
+        if (!items?.length) items = await readShared(true);
+        if (!items.length) throw new Error(reason);
+      } else {
+        if (!items || (task && unresolvedPost)) {
+          items = await resolveManualMediaItems(videoUrl, tab, Boolean(task));
+        }
+        // A page scan can include posters, ads, unrelated clips and audio segments.
+        // Fall back only to an unambiguous video, never a cover or a whole feed.
+        const videos = videoCandidates(items);
+        if (videos.length === 1) items = videos;
+        else if (isPost?.type === "video" && items.length === 1 && items[0].media_url === videoUrl.href) {
+          // Only the exact original post can reach the legacy resolver. Never substitute a poster.
+          if (task) fallbackReason = reason;
+          setVideoResult("正在用原帖地址重新解析…");
+        } else if (!(isPost && !isPost.type && !task)) {
+          throw new Error(videos.length > 1 ? "原页有多个视频，无法确定目标。请粘贴单条视频链接。" : reason);
+        }
       }
     }
-    if (!items.length) throw new Error("没有找到可采集的图片或视频");
+    if (!items.length) throw new Error(shared
+      ? "没有读取到该作品的原图或视频，请在浏览器中打开原帖，确认可查看后重试"
+      : "没有找到可采集的图片或视频");
     videoProgress.hidden = false;
     videoProgress.max = 100;
     videoProgress.value = 0;
@@ -592,7 +617,7 @@ async function collectManual(resume = null) {
     } else {
       setVideoResult(duplicate ? "已跳过重复素材，素材库中已有同一文件" : "素材已保存到 Lumina 灵感库");
     }
-    if (!unconfirmed && (!failures.length || saved > 0 || duplicate > 0)) {
+    if (!unconfirmed && !failures.length) {
       input.value = "";
     }
   } catch (error) {
@@ -605,6 +630,15 @@ async function collectManual(resume = null) {
   }
 }
 
+videoInput.addEventListener("paste", event => {
+  if (videoInput.readOnly) return;
+  const text = event.clipboardData?.getData("text/plain");
+  const address = globalThis.__LuminaMedia.shareAddress(text);
+  if (address && text.trim() !== address.href) {
+    event.preventDefault();
+    videoInput.value = address.href;
+  }
+});
 videoButton.addEventListener("click", () => collectManual());
 
 document.getElementById("video-url").addEventListener("keydown", (event) => {
@@ -632,7 +666,16 @@ async function scanActiveTabImages(tabId) {
   return scan();
 }
 
-pageButton.addEventListener("click", () => collectPage());
+pageButton.addEventListener("click", async () => {
+  if (collecting) return;
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
+  if (collecting) return;
+  if (globalThis.__LuminaMedia.shareTarget(tab?.url)) {
+    videoInput.value = tab.url;
+    return collectManual();
+  }
+  return collectPage();
+});
 retryButton.addEventListener("click", () => collectPage(failedItems));
 stopButton.addEventListener("click", () => {
   stopPage = true;

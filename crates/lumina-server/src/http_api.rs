@@ -185,7 +185,7 @@ pub struct AgentModelsRequest {
     pub clear_api_key: Option<bool>,
 }
 
-pub async fn run_http_server(state: AppState, port: u16) -> Result<()> {
+pub async fn run_http_server(state: AppState, port: u16, _nas: bool) -> Result<()> {
     // Only allow browser extension origins and localhost callers rather than `*`.
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| {
@@ -212,6 +212,8 @@ pub async fn run_http_server(state: AppState, port: u16) -> Result<()> {
             header::HeaderName::from_static("x-lumina-library"),
         ]);
 
+    #[cfg(target_os = "macos")]
+    let bridge_lib = state.lib.clone();
     let app = Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/reindex", post(reindex))
@@ -246,6 +248,13 @@ pub async fn run_http_server(state: AppState, port: u16) -> Result<()> {
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    #[cfg(target_os = "macos")]
+    {
+        let root = lock(&bridge_lib).storage.root().to_path_buf();
+        if let Err(err) = crate::mcp::bridge::listen(bridge_lib, &root, _nas) {
+            eprintln!("Lumina MCP 本机服务未启用: {err}");
+        }
+    }
     eprintln!("Lumina local HTTP API listening on http://{addr}");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
@@ -900,19 +909,42 @@ async fn ensure_thumbnail(state: &AppState, id: &str) -> Result<PathBuf, (Status
                 let Ok(original) = storage.verified_original(&meta) else {
                     return;
                 };
-                let target = storage.thumbnail_path(&id);
-                let temporary = StagedFile(target.with_file_name(format!(".{}.jpg", Ulid::new())));
-                if lumina_media::preview(&original, &meta, &temporary.0).is_ok()
-                    && storage.metadata_path(&id).is_file()
-                {
-                    let _ = std::fs::rename(&temporary.0, target);
-                }
+                let _ = cache_preview(&storage, &meta, &original, false);
             }
         })
         .await
         .map_err(internal_error)?;
     }
     Ok(path)
+}
+
+pub(crate) fn cache_preview(
+    storage: &LibraryStorage,
+    meta: &AssetMetadata,
+    original: &std::path::Path,
+    sprite: bool,
+) -> Result<PathBuf> {
+    let target = if sprite {
+        storage.sprite_path(&meta.id)
+    } else {
+        storage.thumbnail_path(&meta.id)
+    };
+    if !target.is_file() {
+        let temporary = StagedFile(target.with_file_name(format!(".{}.jpg", Ulid::new())));
+        if sprite {
+            lumina_media::video::generate_scrub_sprite(
+                original,
+                &temporary.0,
+                lumina_media::SPRITE_FRAMES,
+                meta.duration_ms,
+            )?;
+        } else {
+            lumina_media::preview(original, meta, &temporary.0)?;
+        }
+        anyhow::ensure!(storage.metadata_path(&meta.id).is_file(), "素材已移除");
+        std::fs::rename(&temporary.0, &target)?;
+    }
+    Ok(target)
 }
 
 async fn get_file(
@@ -1385,7 +1417,39 @@ fn looks_like_page_candidate(url: &reqwest::Url) -> bool {
         || host.ends_with("cloudinary.com")
         || host.ends_with("imgix.net")
         || host.ends_with("googleusercontent.com");
-    if known_media_host {
+    // Public media endpoints on these CDNs often end in /video/ or /play/.
+    let post_cdn = [
+        "douyinvod.com",
+        "douyinpic.com",
+        "byteimg.com",
+        "bytecdn.cn",
+        "amemv.com",
+        "aweme.snssdk.com",
+        "kwai.net",
+        "kwai.com",
+        "kwaicdn.com",
+        "kuaishouzt.com",
+        "ksyuncdn.com",
+        "gifshow.com",
+        "ksapisrv.com",
+        "ks-cdn.com",
+        "ksord.com",
+        "ks-cdn.cn",
+        "yximgs.com",
+        "yxixy.com",
+        "weibocdn.com",
+        "tiktokcdn.com",
+        "tiktokv.com",
+        "tiktokcdn-us.com",
+        "ibytedtos.com",
+        "fbcdn.net",
+        "cdninstagram.com",
+        "redd.it",
+        "xhscdn.net",
+    ]
+    .iter()
+    .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")));
+    if known_media_host || post_cdn {
         return false;
     }
     let page_segment = path.split('/').any(|segment| {

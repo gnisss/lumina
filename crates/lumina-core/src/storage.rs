@@ -25,7 +25,7 @@ pub struct LibraryStorage {
 /// A cheap fingerprint of the source folders used to detect changes made by
 /// another Lumina process on the same NAS library without rescanning metadata
 /// on every request.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LibrarySourceSignature {
     pub assets_modified_ns: u128,
     pub assets_size: u64,
@@ -325,6 +325,21 @@ impl LibraryStorage {
         }
     }
 
+    /// A cursor alone cannot distinguish an appended journal from a replacement.
+    pub(crate) fn journal_anchor(&self, cursor: u64) -> Result<[u8; 28]> {
+        let mut file = fs::File::open(self.changes_path())?;
+        file.seek(SeekFrom::Start(
+            cursor.checked_sub(28).context("invalid journal cursor")?,
+        ))?;
+        let mut record = [0; 28];
+        file.read_exact(&mut record)?;
+        if !matches!(record[0], b'u' | b'd') || record[27] != b'\n' {
+            bail!("invalid journal boundary");
+        }
+        validate_asset_id(std::str::from_utf8(&record[1..27])?)?;
+        Ok(record)
+    }
+
     /// Reads complete change-log records from `offset`. A partial final line is
     /// left for the next request so a reader never consumes half a publication.
     pub fn read_changes_from(&self, offset: u64) -> Result<(u64, Vec<SourceChange>, bool)> {
@@ -621,7 +636,7 @@ impl LibraryStorage {
     pub fn scan_all_metadata(&self) -> Result<Vec<AssetMetadata>> {
         let mut items = Vec::new();
         let assets_dir = self.assets_root();
-        if !assets_dir.exists() {
+        if !assets_dir.try_exists()? {
             return Ok(items);
         }
 
@@ -631,11 +646,18 @@ impl LibraryStorage {
                 continue;
             }
             let meta_path = entry.path().join(METADATA_FILE);
-            if !meta_path.exists() {
+            if !meta_path.try_exists()? {
                 continue;
             }
             match self.read_metadata(&entry.file_name().to_string_lossy()) {
                 Ok(meta) => items.push(meta),
+                Err(err)
+                    if err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
+                {
+                    return Err(err);
+                }
                 Err(err) => eprintln!("lumina: skipping {}: {err}", meta_path.display()),
             }
         }

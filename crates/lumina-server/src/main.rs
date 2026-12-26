@@ -99,7 +99,17 @@ async fn main() -> Result<()> {
         }
     }
 
-    if nas_settings.is_some() {
+    let nas = nas_settings.is_some();
+    let library_path = std::path::absolute(&library_path)?;
+    if mode == Mode::Mcp {
+        // Negotiate MCP before touching a network volume. An unavailable share
+        // can be reconnected without restarting the client.
+        return tokio::task::spawn_blocking(move || {
+            mcp::run_mcp_stdio(library_path, cache_dir, nas)
+        })
+        .await?;
+    }
+    if nas {
         if cache_dir.is_none() {
             bail!("NAS 素材库需要单独的本机缓存");
         }
@@ -110,7 +120,6 @@ async fn main() -> Result<()> {
         println!("{}", resolve_token(token, settings)?);
         return Ok(());
     }
-    let library_path = std::path::absolute(&library_path)?;
     let lib = match cache_dir {
         Some(cache) => LuminaLibrary::open_with_cache(&library_path, std::path::absolute(&cache)?)
             .with_context(|| {
@@ -125,29 +134,17 @@ async fn main() -> Result<()> {
     };
     let storage = lib.storage.clone();
 
-    match mode {
-        Mode::PrintToken => unreachable!(),
-        Mode::Mcp => {
-            eprintln!("lumina-mcp: library {}", storage.root().display());
-            let lib = Arc::new(Mutex::new(lib));
-            // The MCP loop is blocking stdio; keep it off the async worker threads.
-            tokio::task::spawn_blocking(move || mcp::run_mcp_stdio(lib)).await??;
-        }
-        Mode::Http => {
-            let token = resolve_token(token, settings)?;
-            let agent_cfg_path = settings.join(".lumina/agent_config.json");
-            let agent_config = AgentConfig::load_from_file_or_env(&agent_cfg_path);
-            let state = http_api::AppState::new(
-                Arc::new(Mutex::new(lib)),
-                storage,
-                token,
-                agent_config,
-                agent_cfg_path,
-            )?;
-            http_api::run_http_server(state, port).await?;
-        }
-    }
-    Ok(())
+    let token = resolve_token(token, settings)?;
+    let agent_cfg_path = settings.join(".lumina/agent_config.json");
+    let agent_config = AgentConfig::load_from_file_or_env(&agent_cfg_path);
+    let state = http_api::AppState::new(
+        Arc::new(Mutex::new(lib)),
+        storage,
+        token,
+        agent_config,
+        agent_cfg_path,
+    )?;
+    http_api::run_http_server(state, port, nas).await
 }
 
 /// Token precedence: `--token` > `$LUMINA_API_TOKEN` > `<library>/.lumina/api_token`
@@ -180,7 +177,7 @@ fn resolve_token(explicit: Option<String>, library_root: &Path) -> Result<String
 }
 
 fn require_share(path: &Path) -> Result<()> {
-    if !path.is_dir() {
+    if !path.try_exists()? || !std::fs::metadata(path)?.is_dir() {
         bail!("NAS 目录未挂载，请先在 Finder 连接共享");
     }
     #[cfg(target_os = "macos")]
