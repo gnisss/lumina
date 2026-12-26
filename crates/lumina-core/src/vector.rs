@@ -49,10 +49,10 @@ impl VectorIndex {
         let Some(q) = normalize(query_embedding) else {
             return Vec::new();
         };
-        let mut scored: Vec<(String, f32)> = self
+        let mut scored: Vec<(&String, f32)> = self
             .embeddings
             .iter()
-            .map(|(id, vec)| (id.clone(), dot(&q, vec)))
+            .map(|(id, vec)| (id, dot(&q, vec)))
             .collect();
         if scored.len() > top_k {
             scored.select_nth_unstable_by(top_k - 1, |a, b| b.1.total_cmp(&a.1));
@@ -60,6 +60,9 @@ impl VectorIndex {
         }
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
         scored
+            .into_iter()
+            .map(|(id, score)| (id.clone(), score))
+            .collect()
     }
 }
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 # Installs Lumina's stdio MCP entry in Codex and Antigravity without requiring
 # either client to be edited by hand. The NAS share must already be mounted.
@@ -77,100 +78,81 @@ CACHE="${LUMINA_MCP_CACHE:-$DEFAULT_CACHE}"
 SETTINGS="${LUMINA_MCP_SETTINGS:-$DEFAULT_SETTINGS}"
 mkdir -p "$CACHE" "$SETTINGS/.lumina" "$HOME/.codex" "$HOME/.gemini/config"
 
-python3 - "$HOME/.gemini/config/mcp_config.json" "$APP_SERVER" "$LIBRARY" "$CACHE" "$SETTINGS" <<'PY'
-import json
-import os
-import sys
+python3 - "$APP_SERVER" "$LIBRARY" "$CACHE" "$SETTINGS" <<'PY'
+import json, os, re, sys, tempfile
 from pathlib import Path
-import tempfile
-
-path, command, library, cache, settings = map(Path, sys.argv[1:])
-
-def write_atomic(path, text):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        backup = path.with_name(path.name + ".lumina-backup")
-        if not backup.exists():
-            backup.write_bytes(path.read_bytes())
-    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+try:
+    import tomllib
+except ImportError:
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
+        import tomli as tomllib
+    except ImportError:
+        raise SystemExit("配置未修改。请使用 Python 3.11 或更高版本，或安装 tomli。")
+
+command, library, cache, settings = sys.argv[1:]
+entry = {"command": command, "args": ["--mcp", "--library", library, "--cache-dir", cache, "--nas-settings-root", settings]}
+codex = Path.home() / ".codex/config.toml"
+gemini = Path.home() / ".gemini/config/mcp_config.json"
+originals = {p: p.read_bytes() if p.exists() else None for p in [codex, gemini]}
+text = (originals[codex] or b"").decode()
+try:
+    expected = tomllib.loads(text)
+    expected.setdefault("mcp_servers", {})["lumina"] = entry
+    config = json.loads(originals[gemini] if originals[gemini] is not None else b"{}")
+    config.setdefault("mcpServers", {})["lumina"] = entry
+except (ValueError, AttributeError, TypeError) as exc:
+    raise SystemExit(f"原配置格式有误，未修改文件。{exc}")
+
+# Preserve comments and formatting outside our table. Never write unless the
+# parsed result matches the original configuration with only Lumina replaced.
+table = re.compile(r'''(?m)^[ \t]*\[[ \t]*(?:mcp_servers|"mcp_servers"|'mcp_servers')[ \t]*\.[ \t]*(?:lumina|"lumina"|'lumina')[ \t]*\][ \t]*(?:#[^\n]*)?$''')
+match = table.search(text)
+if match:
+    following = re.compile(r"(?m)^[ \t]*\[").search(text, match.end())
+    text = text[:match.start()] + (text[following.start():] if following else "")
+text = text.rstrip() + "\n\n[mcp_servers.lumina]\n" + "".join(
+    f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in entry.items())
+output = {codex: text.encode(), gemini: (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode()}
+try:
+    if tomllib.loads(text) != expected or json.loads(output[gemini]) != config:
+        raise ValueError("存在不兼容的配置项")
+except ValueError as exc:
+    raise SystemExit(f"新配置验证失败，未修改文件。{exc}")
+
+def atomic(path, data):
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(temp_name, 0o600)
-        os.replace(temp_name, path)
+        os.replace(tmp, path)
     finally:
-        if os.path.exists(temp_name):
-            os.unlink(temp_name)
+        Path(tmp).unlink(missing_ok=True)
 
-if path.exists():
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise SystemExit(f"Antigravity 配置不是有效 JSON: {exc}")
-else:
-    data = {}
-if not isinstance(data, dict):
-    raise SystemExit("Antigravity 配置根节点必须是 JSON 对象")
-servers = data.setdefault("mcpServers", {})
-if not isinstance(servers, dict):
-    raise SystemExit("Antigravity 配置中的 mcpServers 必须是对象")
-servers["lumina"] = {
-    "command": str(command),
-    "args": [
-        "--mcp",
-        "--library", str(library),
-        "--cache-dir", str(cache),
-        "--nas-settings-root", str(settings),
-    ],
-}
-write_atomic(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-PY
+for path, old in originals.items():
+    backup = path.with_name(path.name + ".lumina-backup")
+    if backup.is_symlink() or path.is_symlink():
+        raise SystemExit("配置或备份为符号链接，未替换文件。")
+    if backup.exists():
+        backup.chmod(0o600)
+    elif old is not None:
+        atomic(backup, old)
 
-CODEX_CONFIG="$HOME/.codex/config.toml"
-touch "$CODEX_CONFIG"
-chmod 600 "$CODEX_CONFIG"
-python3 - "$CODEX_CONFIG" "$APP_SERVER" "$LIBRARY" "$CACHE" "$SETTINGS" <<'PY'
-import re
-import sys
-import os
-import tempfile
-from pathlib import Path
-
-path, command, library, cache, settings = map(Path, sys.argv[1:])
-
-def write_atomic(path, text):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        backup = path.with_name(path.name + ".lumina-backup")
-        if not backup.exists():
-            backup.write_bytes(path.read_bytes())
-    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temp_name, 0o600)
-        os.replace(temp_name, path)
-    finally:
-        if os.path.exists(temp_name):
-            os.unlink(temp_name)
-
-text = path.read_text(encoding="utf-8")
-# Replace only the Lumina table. Other Codex settings and MCP servers remain intact.
-text = re.sub(r"(?ms)^\[mcp_servers\.lumina\]\n.*?(?=^\[|\Z)", "", text)
-block = "\n[mcp_servers.lumina]\n" + "\n".join([
-    f'command = {str(command)!r}',
-    "args = [",
-    '  "--mcp",',
-    f'  "--library", {str(library)!r},',
-    f'  "--cache-dir", {str(cache)!r},',
-    f'  "--nas-settings-root", {str(settings)!r}',
-    "]",
-]) + "\n"
-write_atomic(path, text.rstrip() + block)
+written = []
+try:
+    for path, data in output.items():
+        if (path.read_bytes() if path.exists() else None) != originals[path]:
+            raise SystemExit("配置已被其他程序修改，请重新运行安装器。")
+        atomic(path, data)
+        written.append(path)
+except BaseException:
+    for path in reversed(written):
+        if originals[path] is None:
+            path.unlink(missing_ok=True)
+        else:
+            atomic(path, originals[path])
+    raise
 PY
 
 echo "Lumina MCP 已配置"

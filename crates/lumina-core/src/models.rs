@@ -55,6 +55,8 @@ pub struct AssetMetadata {
     /// Absolute path of media kept outside the library until explicitly migrated.
     #[serde(default)]
     pub external_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_owner: Option<String>,
     #[serde(default)]
     pub duration_ms: Option<u64>,
     #[serde(default)]
@@ -65,6 +67,8 @@ pub struct AssetMetadata {
     pub folders: Vec<String>,
     #[serde(default)]
     pub rating: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
     #[serde(default)]
     pub notes: String,
     #[serde(default)]
@@ -141,6 +145,8 @@ pub struct AssetPatch {
     pub add_existing_folder: Option<String>,
     pub set_ai_caption: Option<String>,
     pub set_rating: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set_favorite: Option<bool>,
     pub set_notes: Option<String>,
 }
 

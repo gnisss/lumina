@@ -19,38 +19,7 @@ const VIDEO_STATUS_TIMEOUT_MS = 12_000;
 const HEALTH_TIMEOUT_MS = 4_000;
 const BROWSER_DOWNLOAD_TIMEOUT_MS = 60_000;
 const MAX_CLIP_BYTES = 100 * 1024 * 1024;
-const NETWORK_MEDIA_TTL_MS = 10 * 60 * 1000;
-const NETWORK_MEDIA_LIMIT = 120;
-const NETWORK_MEDIA_TYPES = new Set(["image", "media", "video"]);
-const networkMediaByTab = new Map();
-
 const media = globalThis.__LuminaMedia;
-
-function rememberNetworkMedia(details) {
-  const tabId = Number(details?.tabId);
-  const rawUrl = details?.url;
-  if (!Number.isInteger(tabId) || tabId < 0 || typeof rawUrl !== "string") return;
-  const type = String(details.type || "").toLowerCase();
-  if (!NETWORK_MEDIA_TYPES.has(type) && !media.isLikelyDirectMediaUrl(rawUrl)) return;
-  if (media.isLikelyPageUrl(rawUrl)) return;
-  const now = Date.now();
-  const current = networkMediaByTab.get(tabId) || [];
-  const fresh = current.filter(item => now - item.time < NETWORK_MEDIA_TTL_MS && item.url !== rawUrl);
-  fresh.push({ url: rawUrl, time: now });
-  if (fresh.length > NETWORK_MEDIA_LIMIT) fresh.splice(0, fresh.length - NETWORK_MEDIA_LIMIT);
-  networkMediaByTab.set(tabId, fresh);
-}
-
-function getNetworkMedia(tabId) {
-  const key = Number(tabId);
-  const now = Date.now();
-  const current = networkMediaByTab.get(key) || [];
-  const fresh = current.filter(item => now - item.time < NETWORK_MEDIA_TTL_MS);
-  if (fresh.length) networkMediaByTab.set(key, fresh);
-  else networkMediaByTab.delete(key);
-  const candidates = fresh.flatMap(item => media.getHighResCandidates(item.url));
-  return media.cleanCandidateUrls(candidates).slice(0, 80);
-}
 
 function isMatchingPageAddress(left, right) {
   try {
@@ -78,22 +47,26 @@ async function scanAllFrames(tabId) {
   }
   const items = [];
   const seen = new Set();
-  for (const frame of frames) {
-    try {
-      const response = await chrome.tabs.sendMessage(
-        numericTab,
-        { type: "LUMINA_SCAN_PAGE_IMAGES" },
-        { frameId: frame.frameId },
-      );
-      if (!response?.ok) continue;
-      for (const item of response.items || []) {
-        const key = item.media_url || item.source_url || JSON.stringify(item);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        items.push(item);
-      }
-    } catch {
-      // A frame without an injected script is simply skipped.
+  // Bound concurrent frame scans so nested feeds don't serialize every scroll.
+  let cursor = 0;
+  const batches = new Array(frames.length);
+  async function scan() {
+    while (cursor < frames.length) {
+      const i = cursor++;
+      try {
+        const response = await chrome.tabs.sendMessage(numericTab,
+          { type: "LUMINA_SCAN_PAGE_IMAGES" }, { frameId: frames[i].frameId });
+        if (response?.ok) batches[i] = response.items;
+      } catch { /* Restricted frame. */ }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, frames.length) }, scan));
+  for (const batch of batches) {
+    for (const item of batch || []) {
+      const key = item.media_url || item.source_url;
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      items.push(item);
     }
   }
   return { ok: true, items };
@@ -180,7 +153,6 @@ async function findPageMedia(pageUrl, retryOriginal) {
         items.push(item);
       }
     } catch {}
-    for (const url of getNetworkMedia(tab.id)) seenUrls.add(url);
   }
   return {
     ok: true,
@@ -192,22 +164,74 @@ async function findPageMedia(pageUrl, retryOriginal) {
   };
 }
 
-if (chrome.tabs?.onRemoved) {
-  chrome.tabs.onRemoved.addListener(tabId => networkMediaByTab.delete(Number(tabId)));
-}
-if (chrome.webNavigation?.onCommitted) {
-  chrome.webNavigation.onCommitted.addListener(details => {
-    if (details?.frameId === 0) networkMediaByTab.delete(Number(details.tabId));
-  });
-}
 if (chrome.webNavigation?.onHistoryStateUpdated) {
-  chrome.webNavigation.onHistoryStateUpdated.addListener(details => {
-    if (details?.frameId === 0) networkMediaByTab.delete(Number(details.tabId));
+  chrome.webNavigation.onHistoryStateUpdated.addListener(({ tabId, frameId }) => {
+    chrome.tabs.sendMessage(tabId, { type: "LUMINA_ROUTE_CHANGED" }, { frameId }).catch(() => {});
   });
 }
 
-async function getConfig() {
-  const stored = await chrome.storage.local.get(DEFAULT_CONFIG);
+// Only the service worker talks to the app. Never return the native reply or
+// its credential to a content script, and never persist a remote app token.
+let resolving;
+function currentTarget() {
+  if (!resolving) {
+    resolving = chrome.runtime.sendNativeMessage("com.lumina.collector", { action: "current" })
+      .finally(() => { resolving = undefined; });
+  }
+  return resolving;
+}
+const pairingError = () => Object.assign(
+  new Error("未能配对。请先打开 Lumina，确认「设置 → 采集器」已关联本浏览器加载的目录。"),
+  { pairing: true });
+const changed = () => Object.assign(new Error("素材库已切换，请重新打开采集器后继续。"), { changed: true });
+async function verifiedTarget() {
+  let target;
+  try {
+    target = await currentTarget();
+    const url = new URL(target.baseUrl);
+    if (!/^https?:$/.test(url.protocol) || url.username || url.password || url.hash || url.search ||
+        typeof target.token !== "string" || !target.token.trim() || !target.libraryID ||
+        !/^[a-f0-9]{64}$/.test(target.rootHash)) throw pairingError();
+    target.baseUrl = url.toString().replace(/\/$/, "");
+  } catch { throw pairingError(); }
+  return target;
+}
+
+async function checkTarget(cfg) {
+  const health = await api(cfg, "health");
+  if (health?.ok !== true || health.service !== "lumina-server" || typeof health.library_root !== "string") throw pairingError();
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(health.library_root));
+  const hash = Array.from(new Uint8Array(bytes), v => v.toString(16).padStart(2, "0")).join("");
+  if (hash !== cfg.rootHash) throw changed();
+  return health;
+}
+
+async function getConfig(pair = false) {
+  const stored = await chrome.storage.local.get({ ...DEFAULT_CONFIG, followApp: null, pairedID: "", folderChoices: {} });
+  let manual;
+  try { manual = manualConfig(stored); }
+  catch (error) { if (!pair && !stored.followApp) throw error; }
+  // Upgrade a previously working connection only when it already names this app.
+  const legacy = stored.followApp === null && manual?.token && chrome.runtime.sendNativeMessage;
+  if (!pair && !stored.followApp && !legacy) return manual;
+  let target;
+  try { target = await verifiedTarget(); }
+  catch (err) { if (!pair && !stored.followApp) return manual; throw err; }
+  const same = manual?.baseUrl === target.baseUrl && manual.token === target.token;
+  if (!pair && !stored.followApp && !same) return manual;
+  const id = target.libraryID;
+  const folder = stored.folderChoices[id] ?? (same && !stored.pairedID ? stored.defaultFolder : "");
+  const cfg = { ...stored, ...target, followApp: true, defaultFolder: folder };
+  if (pair || !stored.followApp || stored.pairedID !== id) {
+    const health = await checkTarget(cfg);
+    const folderChoices = { ...stored.folderChoices, [id]: folder };
+    await chrome.storage.local.set({ followApp: true, pairedID: id, folderChoices });
+    cfg.health = health;
+  }
+  return cfg;
+}
+
+function manualConfig(stored) {
   let baseUrl = String(stored.baseUrl || "").trim();
   if (!baseUrl) {
     const host = stored.host === "localhost" ? "localhost" : "127.0.0.1";
@@ -216,10 +240,10 @@ async function getConfig() {
   }
   try {
     const parsed = new URL(baseUrl);
-    if (!/^https?:$/.test(parsed.protocol)) throw new Error("unsupported protocol");
+    if (!/^https?:$/.test(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) throw new Error("unsupported protocol");
     baseUrl = parsed.toString().replace(/\/$/, "");
   } catch {
-    baseUrl = DEFAULT_CONFIG.baseUrl;
+    throw new Error("服务地址无效，请检查手动连接。");
   }
   return {
     ...DEFAULT_CONFIG,
@@ -258,9 +282,10 @@ async function api(cfg, route, body) {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     try {
       const res = await fetch(buildApiUrl(cfg, "/api/v1/" + route), {
-        method: body ? "POST" : "GET",
+        method: body ? "POST" : "GET", redirect: "error", credentials: "omit",
         headers: {
           Authorization: 'Bearer ' + cfg.token,
+          ...(cfg.rootHash && { "X-Lumina-Library": cfg.rootHash }),
           ...(body && { "Content-Type": "application/json" }),
         },
         body: body && JSON.stringify(body),
@@ -268,7 +293,7 @@ async function api(cfg, route, body) {
       });
       if (res.ok) return await res.json();
       const detail = (await res.text().catch(() => "")).trim();
-      const message = res.status === 401 ? "API Token 无效，请在插件弹窗重新填写" : detail || 'HTTP ' + res.status;
+      const message = res.status === 401 ? "连接凭据已失效，请重新配对" : detail || 'HTTP ' + res.status;
       lastError = Object.assign(new Error(message), { status: res.status });
       if (![408, 425, 429, 500, 502, 503, 504].includes(res.status)) throw lastError;
     } catch (error) {
@@ -341,9 +366,10 @@ async function uploadBrowserCandidate(candidate, payload, cfg) {
   }
   if (payload.auto_tag !== undefined) params.set("auto_tag", String(Boolean(payload.auto_tag)));
   const res = await fetch(buildApiUrl(cfg, "/api/v1/upload?") + params.toString(), {
-    method: "POST",
+    method: "POST", redirect: "error", credentials: "omit",
     headers: {
       Authorization: "Bearer " + cfg.token,
+      ...(cfg.rootHash && { "X-Lumina-Library": cfg.rootHash }),
       "Content-Type": blob.type || contentType || "application/octet-stream",
     },
     body: blob,
@@ -351,12 +377,12 @@ async function uploadBrowserCandidate(candidate, payload, cfg) {
   }).catch(error => { throw requestError(error, true); });
   if (res.ok) return res.json().catch(error => { throw requestError(error, true); });
   const detail = (await res.text().catch(() => "")).trim();
-  throw new Error(detail || `HTTP ${res.status}`);
+  throw Object.assign(new Error(detail || `HTTP ${res.status}`), { status: res.status });
 }
 
 async function ingestToLumina({ candidate_urls, media_url, fallback_url, ...payload }, cfg = null) {
   cfg ??= await getConfig();
-  if (!cfg.token) throw new Error("未配置 API Token，请点击插件图标填入 Token");
+  if (!cfg.token) throw new Error("请打开采集器与 Lumina 配对");
   const isXPage = Boolean(media.parseXStatusAddress(media_url));
   const urls = Array.isArray(candidate_urls) && candidate_urls[0] === media_url
     ? candidate_urls
@@ -384,7 +410,7 @@ async function ingestToLumina({ candidate_urls, media_url, fallback_url, ...payl
     try {
       return await uploadBrowserCandidate(candidates[0], ingestPayload, cfg);
     } catch (error) {
-      if (error.uncertain || /100 MiB|Token|HTTP 401/i.test(error.message)) throw error;
+      if (error.uncertain || error.status === 409 || /100 MiB|Token|HTTP 401/i.test(error.message)) throw error;
       browserFailure = error;
     }
   }
@@ -401,7 +427,7 @@ async function ingestToLumina({ candidate_urls, media_url, fallback_url, ...payl
       try {
         return await uploadBrowserCandidate(candidate, ingestPayload, cfg);
       } catch (browserError) {
-        if (browserError.uncertain) throw browserError;
+        if (browserError.uncertain || browserError.status === 409) throw browserError;
         lastError = requestError(browserError);
       }
     }
@@ -474,14 +500,14 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 });
 
 async function startVideo(cfg, url) {
-  if (!cfg.token) throw new Error("请先填写 API Token");
+  if (!cfg.token) throw new Error("请先与 Lumina 配对");
   const { videoTask } = await chrome.storage.session.get("videoTask");
-  if (videoTask?.url === url && videoTask.baseUrl === cfg.baseUrl && videoTask.folder === cfg.defaultFolder) {
+  if (videoTask?.url === url && videoTask.baseUrl === cfg.baseUrl && videoTask.libraryID === cfg.libraryID && videoTask.folder === cfg.defaultFolder) {
     return videoTask;
   }
   const job = await api(cfg, "videos", { url, folder: cfg.defaultFolder, auto_tag: cfg.autoTag });
   if (!/^[0-9A-Z]{26}$/.test(job.id)) throw new Error("视频任务响应无效");
-  const task = { id: job.id, url, baseUrl: cfg.baseUrl, folder: cfg.defaultFolder };
+  const task = { id: job.id, url, baseUrl: cfg.baseUrl, libraryID: cfg.libraryID, folder: cfg.defaultFolder };
   await chrome.storage.session.set({ videoTask: task });
   return task;
 }
@@ -490,14 +516,12 @@ async function respond(msg) {
   if (msg.type === "LUMINA_SCAN_ALL_FRAMES") {
     return scanAllFrames(msg.tabId);
   }
-  if (msg.type === "LUMINA_NETWORK_MEDIA") {
-    return { ok: true, urls: getNetworkMedia(msg.tabId) };
-  }
   if (msg.type === "LUMINA_FIND_PAGE_MEDIA") {
     return findPageMedia(msg.page_url, msg.retryOriginal === true);
   }
-  const cfg = await getConfig();
-  if (!cfg.token) return { ok: false, reason: "missing_token", error: "请先填入 API Token" };
+  const cfg = await getConfig(msg.type === "LUMINA_PAIR");
+  if (msg.libraryID && msg.libraryID !== cfg.libraryID) throw changed();
+  if (!cfg.token) return { ok: false, reason: "missing_token", error: "请先与 Lumina 配对" };
   switch (msg.type) {
     case "LUMINA_VIDEO_START":
       return { ok: true, task: await startVideo(cfg, msg.url) };
@@ -508,17 +532,22 @@ async function respond(msg) {
       return { ok: true, progress: await api(cfg, "videos/" + msg.id) };
     case "LUMINA_INGEST":
       return { ok: true, data: await ingestToLumina(msg.payload, cfg) };
-    case "LUMINA_HEALTH":
-      return { ok: true, data: await api(cfg, "health") };
+    case "LUMINA_PAIR":
+    case "LUMINA_HEALTH": {
+      const health = cfg.health || await (cfg.followApp ? checkTarget(cfg) : api(cfg, "health"));
+      return { ok: true, data: { total_assets: health.total_assets }, baseUrl: cfg.baseUrl,
+        libraryID: cfg.libraryID, folder: cfg.defaultFolder, label: cfg.label, mode: cfg.mode };
+    }
     case "LUMINA_LIST_FOLDERS":
-      return { ok: true, ...await api(cfg, "folders") };
+      return { ok: true, ...await api(cfg, "folders"), libraryID: cfg.libraryID, folder: cfg.defaultFolder };
   }
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (!["LUMINA_VIDEO_START", "LUMINA_VIDEO_STATUS", "LUMINA_INGEST", "LUMINA_HEALTH", "LUMINA_LIST_FOLDERS", "LUMINA_NETWORK_MEDIA", "LUMINA_FIND_PAGE_MEDIA", "LUMINA_SCAN_ALL_FRAMES"].includes(msg?.type)) return;
+  if (msg?.type === "LUMINA_PAIR" && _sender.url !== chrome.runtime.getURL("popup/popup.html")) return;
+  if (!["LUMINA_PAIR", "LUMINA_VIDEO_START", "LUMINA_VIDEO_STATUS", "LUMINA_INGEST", "LUMINA_HEALTH", "LUMINA_LIST_FOLDERS", "LUMINA_FIND_PAGE_MEDIA", "LUMINA_SCAN_ALL_FRAMES"].includes(msg?.type)) return;
   respond(msg).then(sendResponse, err => {
-    const reason = err.uncertain ? "uncertain" : err.status === 401 ? "unauthorized"
+    const reason = err.pairing ? "pairing" : err.changed || err.status === 409 ? "changed" : err.uncertain ? "uncertain" : err.status === 401 ? "unauthorized"
       : err.status ? "http_" + err.status : "offline";
     sendResponse({ ok: false, reason, error: requestError(err).message });
   });

@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import AVFoundation
 import Foundation
 import ImageIO
@@ -23,15 +24,11 @@ private actor ThumbnailPermitPool {
         await withCheckedContinuation { continuation in
             waiters.append(continuation)
         }
-        active += 1
     }
 
     func release() {
-        active = max(0, active - 1)
-        if let next = waiters.first {
-            waiters.removeFirst()
-            next.resume()
-        }
+        if waiters.isEmpty { active -= 1 }
+        else { waiters.removeFirst().resume() }
     }
 }
 
@@ -70,10 +67,16 @@ struct ColorSwatch: Identifiable, Hashable, Sendable {
         "\(Int((ratio * 100).rounded()))%"
     }
 
-    var rgb: (r: Int, g: Int, b: Int)? {
-        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-        guard cleaned.count == 6, let value = UInt64(cleaned, radix: 16) else { return nil }
-        return (Int((value >> 16) & 0xFF), Int((value >> 8) & 0xFF), Int(value & 0xFF))
+    typealias RGB = (r: Int, g: Int, b: Int)
+
+    var rgb: RGB? {
+        // Library colors are #RRGGBB. Keep accepting the same padded inputs for pasted colors.
+        let cleaned = hex.utf8.count == 7 && hex.hasPrefix("#")
+            ? hex.dropFirst()
+            : hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)[...]
+        guard cleaned.utf8.count == 6, cleaned.first?.isHexDigit == true,
+              let value = UInt32(cleaned, radix: 16) else { return nil }
+        return (Int(value >> 16), Int((value >> 8) & 0xFF), Int(value & 0xFF))
     }
 
     var normalizedHex: String {
@@ -115,9 +118,8 @@ struct ColorSwatch: Identifiable, Hashable, Sendable {
         return Color(red: Double(rgb.r) / 255.0, green: Double(rgb.g) / 255.0, blue: Double(rgb.b) / 255.0)
     }
 
-    func isClose(to otherHex: String) -> Bool {
-        let target = ColorSwatch(hex: otherHex, ratio: 0).rgb
-        guard let a = rgb, let b = target else { return false }
+    func isClose(to b: RGB) -> Bool {
+        guard let a = rgb else { return false }
         let dr = a.r - b.r
         let dg = a.g - b.g
         let db = a.b - b.b
@@ -172,6 +174,7 @@ struct InspirationAsset: Identifiable, Hashable, Sendable {
     var tags: [String]
     var folders: [String]
     var rating: Int
+    var favorite = false
     var notes: String
     var sourceURL: String?
     var pageURL: String?
@@ -180,6 +183,8 @@ struct InspirationAsset: Identifiable, Hashable, Sendable {
     var colors: [ColorSwatch]
     var localURL: URL?
     var externalPath: String?
+    var externalOwner: String?
+    var contentHash: String?
     var fileSize: UInt64 = 0
     var addedAt = Date.distantPast
     var modifiedAt = Date.distantPast
@@ -240,7 +245,7 @@ struct InspirationAsset: Identifiable, Hashable, Sendable {
 
     init(server asset: LuminaClient.ServerAsset, libraryRoot: String?) {
         let local: URL? = if let external = asset.externalPath, !external.isEmpty, libraryRoot != nil {
-            URL(fileURLWithPath: external)
+            asset.externalOwner == nil || asset.externalOwner == LuminaClient.deviceID ? URL(fileURLWithPath: external) : nil
         } else {
             libraryRoot.map {
                 URL(fileURLWithPath: $0, isDirectory: true)
@@ -265,6 +270,9 @@ struct InspirationAsset: Identifiable, Hashable, Sendable {
             localURL: local,
             externalPath: asset.externalPath
         )
+        favorite = asset.favorite ?? false
+        contentHash = asset.contentHash
+        externalOwner = asset.externalOwner
         ocrText = asset.ocrText
         fileSize = asset.fileSize
         addedAt = Self.timestamp(asset.addedAt) ?? .distantPast
@@ -294,6 +302,7 @@ enum AssetSort: String, CaseIterable {
 
 enum SidebarDestination: Hashable, Sendable {
     case all
+    case favorites
     case untagged
     case videos
     case folder(String)
@@ -301,14 +310,16 @@ enum SidebarDestination: Hashable, Sendable {
 }
 
 enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
-    case server = "服务与目录"
+    case server = "素材库"
     case agent = "Agent 模型"
+    case collector = "采集器"
     case updates = "软件更新"
     var id: String { rawValue }
 }
 
 struct AssetFacets {
     var videos = 0
+    var favorites = 0
     var untagged = 0
     var folderCounts: [String: Int] = [:]
     var tagCounts: [String: Int] = [:]
@@ -319,6 +330,7 @@ struct AssetFacets {
         for name in customFolders where !name.isEmpty { folderCounts[name] = 0 }
         for asset in assets {
             if asset.kind == .video { videos += 1 }
+            if asset.favorite { favorites += 1 }
             if asset.tags.isEmpty { untagged += 1 }
             Self.count(asset.folders, in: &folderCounts)
             Self.count(asset.tags, in: &tagCounts)
@@ -338,6 +350,27 @@ struct AssetFacets {
     }
 }
 
+/// Share the same ID order across the grid, selection and preview. An order
+/// never owns the assets, so it cannot retain a second copy of their metadata.
+struct AssetOrder {
+    let ids: [String]
+    private let positions: [String: Int]
+
+    init(_ items: [InspirationAsset]) {
+        ids = items.map(\.id)
+        var index = [String: Int](minimumCapacity: ids.count)
+        for i in ids.indices.reversed() { index[ids[i]] = i }
+        positions = index
+    }
+
+    subscript(id: String) -> Int? { positions[id] }
+
+    func first(in selection: Set<String>) -> String? {
+        if selection.count > ids.count / 8 { return ids.first(where: selection.contains) }
+        return selection.lazy.compactMap { positions[$0] }.min().map { ids[$0] }
+    }
+}
+
 @MainActor
 @Observable
 final class AssetStore {
@@ -347,13 +380,19 @@ final class AssetStore {
     private static let cardWidthDefaultsKey = "lumina.grid.cardWidth"
 
     @ObservationIgnored private var cachedFacets: AssetFacets?
-    @ObservationIgnored private var cachedResults: [InspirationAsset]?
+    @ObservationIgnored private var cachedOrder: AssetOrder?
+    @ObservationIgnored private var cachedVisibleOrder: AssetOrder?
+    @ObservationIgnored private var cachedResults: [InspirationAsset]? {
+        didSet { if cachedResults == nil { cachedLayout = nil; cachedVisibleOrder = nil } }
+    }
+    @ObservationIgnored private var cachedLayout: (width: CGFloat, spacing: CGFloat, columns: [[MasonryEntry]])?
     @ObservationIgnored private var searchableText: [String: String] = [:]
     @ObservationIgnored private var videoPreviewURLs: [String: URL] = [:]
     @ObservationIgnored private var reloadID = UUID()
     var assets: [InspirationAsset] = [] {
         didSet {
             cachedFacets = nil
+            cachedOrder = nil
             cachedResults = nil
             searchableText.removeAll(keepingCapacity: true)
         }
@@ -371,6 +410,7 @@ final class AssetStore {
     var selectedAssetID: String?
     var selectedAssetIDs: Set<String> = []
     var lastClickedAssetID: String?
+    private(set) var dragPrefix = "lumina-assets:\(UUID().uuidString):"
     var previewAssetID: String?
     var showNewFolderSheet: Bool = false
     var newFolderAssignAssetIDs: [String] = []
@@ -387,7 +427,9 @@ final class AssetStore {
     }
     /// Actual display aspect ratios (width / height) observed from decoded thumbnails,
     /// overriding missing (0×0) or EXIF-rotated server metadata.
-    private(set) var resolvedAspectRatios: [String: Double] = [:]
+    private(set) var resolvedAspectRatios: [String: Double] = [:] {
+        didSet { cachedLayout = nil }
+    }
     var searchQuery: String = "" { didSet { cachedResults = nil } }
     var sortField = AssetSort(rawValue: UserDefaults.standard.string(forKey: "lumina.sort.field") ?? "") ?? .added {
         didSet {
@@ -410,11 +452,100 @@ final class AssetStore {
     var agentButtonTitle: String {
         selectedAssetIDs.count > 1 ? "Agent 建议（\(selectedAssetIDs.count) 项）" : "Agent 建议"
     }
-    var isConnected: Bool = false
+    var isConnected: Bool = false {
+        didSet { if oldValue && !isConnected { pairing.suspend() } }
+    }
     var showConnectionSheet: Bool = false
     var settingsTab: SettingsTab = .server
     var activeAgentModel: String = ""
     var statusBanner: String?
+    var showActivity = false
+    var activity: [LibraryActivity] = []
+    var notice: LibraryActivity?
+    var migrationProgress: Double?
+    var migrationLabel: String?
+    var taggingProgress: Double?
+    var drafts = NoteDrafts()
+    var searchFocusRequest = 0
+
+    var hasFilters: Bool { !searchQuery.isEmpty || minRating > 0 || colorFilterHex != nil }
+
+    func resetFilters() {
+        searchQuery = ""
+        minRating = 0
+        colorFilterHex = nil
+    }
+
+    func report(_ message: String, errors: [String] = [], keep: Bool = false, assetID: String? = nil) {
+        let event = LibraryActivity(message: message, failures: errors, keep: keep, assetID: assetID)
+        activity.insert(event, at: 0)
+        if activity.count > 20 { activity.removeLast() }
+        statusBanner = message
+        notice = event
+    }
+
+    @ObservationIgnored private var pendingLink: String?
+    @ObservationIgnored private var copyTask: Task<Void, Never>?
+
+    func openAssetLink(_ url: URL) {
+        guard let id = AssetLink.id(url) else {
+            report("素材链接无效", keep: true)
+            return
+        }
+        pendingLink = id
+        if libraryRoot != nil { resolvePendingLink() }
+    }
+
+    func resolvePendingLink() {
+        guard let id = pendingLink else { return }
+        pendingLink = nil
+        guard asset(id) != nil else {
+            report("当前素材库中未找到该素材，请检查所连接的库。", keep: true)
+            return
+        }
+        reveal(id)
+    }
+
+    func copyAssetLinks(_ ids: [String], to board: NSPasteboard = .general) {
+        guard let text = AssetLink.text(ids) else { report("请先连接含有这些素材的素材库。"); return }
+        copyTask?.cancel()
+        board.clearContents()
+        report(board.setString(text, forType: .string) ? "已复制 \(ids.count) 个素材链接" : "写入剪贴板失败")
+    }
+
+    func copyOriginals(_ ids: [String], to board: NSPasteboard = .general) {
+        let items = ids.compactMap { asset($0) }
+        guard !items.isEmpty, items.count == ids.count else { report("所选素材已变更，请重新选择。"); return }
+        let destination = isConnected ? client : nil
+        let revision = board.changeCount, root = libraryRoot
+        copyTask?.cancel()
+        if items.count > 1 || items.first?.localURL == nil { report("正在准备 \(items.count) 个原件…") }
+        copyTask = Task {
+            do {
+                let prepared = try await AssetClipboard.prepare(items, client: destination)
+                guard !Task.isCancelled, root == libraryRoot, board.changeCount == revision else {
+                    if let folder = prepared.staging { try? FileManager.default.removeItem(at: folder) }
+                    if !Task.isCancelled { report("素材库或剪贴板已更改，请重新复制。") }
+                    return
+                }
+                report(prepared.write(to: board) ? "已复制 \(items.count) 个素材原件" : "写入剪贴板失败")
+            } catch {
+                if !Task.isCancelled { report("复制原件失败 · " + error.localizedDescription, keep: true) }
+            }
+        }
+    }
+
+    func reveal(_ id: String) {
+        guard order[id] != nil else { return }
+        if visibleOrder[id] == nil {
+            resetFilters()
+            if visibleOrder[id] == nil { selection = .all }
+        }
+        selectAsset(id)
+        previewAssetID = id
+        notice = nil
+        showActivity = false
+    }
     private(set) var importProgress: Double?
     private(set) var importProgressLabel: String?
 
@@ -423,7 +554,22 @@ final class AssetStore {
     var libraryRoot: String?
     let serverManager = ServerManager()
     let updater = AppUpdater()
+    let collector = CollectorManager()
     private var migrations = 0
+    var isMigrating: Bool { migrations > 0 }
+    private(set) var stopAfterCurrent = false
+    private(set) var remainingImports = 0
+
+    func stopRemainingImports() {
+        stopAfterCurrent = true
+        importProgressLabel = "完成当前项后停止"
+    }
+
+    private(set) var isRefreshing = false
+    @ObservationIgnored private var revision: String?
+    @ObservationIgnored private var activeImportID: UUID?
+    @ObservationIgnored private var queuedImportID: UUID?
+    @ObservationIgnored private var importTask: Task<Void, Never>?
 
     func openUpdates(check: Bool = false) {
         settingsTab = .updates
@@ -449,14 +595,27 @@ final class AssetStore {
 
     var remote: LibraryConnection? { serverManager.connections.remote }
     var currentConnection: LibraryConnection? { remote ?? serverManager.connections.nas }
-    var connectionName: String { currentConnection?.title ?? "本机服务" }
+    var connectionName: String { currentConnection?.title ?? "本机素材库" }
+    let pairing = CollectorPairing()
+    private var verifiedRoot: String?
+
+    func registerCollector() async {
+        await pairing.register(folder: collector.folder)
+        guard isConnected else { pairing.suspend(); return }
+        publishCollector()
+    }
+
+    private func publishCollector() {
+        guard isConnected, let verifiedRoot, let client else { return }
+        pairing.publish(client: client, root: verifiedRoot, connection: currentConnection, settings: serverManager.settingsRoot)
+    }
     var connectionStatus: String {
         if let currentConnection { return (isConnected ? "已连接 · " : "未连接 · ") + currentConnection.title }
         return serverManager.state.statusText
     }
     private var canEdit: Bool {
         if isConnected || (libraryRoot == nil && currentConnection == nil) { return true }
-        statusBanner = "后台服务未连接，重新连接后才能保存修改"
+        report("后台服务未连接，重新连接后才能保存修改", keep: true)
         return false
     }
 
@@ -466,7 +625,6 @@ final class AssetStore {
     private let thumbnailPermitPool = ThumbnailPermitPool(limit: 8)
     @ObservationIgnored private var thumbnailTasks: [String: Task<NSImage?, Never>] = [:]
     @ObservationIgnored private var autoRefreshTask: Task<Void, Never>?
-    @ObservationIgnored private var lastObservedAssetCount: Int?
     @ObservationIgnored private var lastObservedLibrarySignature: String?
 
     var canUndo: Bool { !isTagging && (isConnected || !undoStack.isEmpty) }
@@ -531,6 +689,21 @@ final class AssetStore {
         return changedServerConfig
     }
 
+    var automaticPort: Bool {
+        get { (UserDefaults.standard.object(forKey: "lumina.server.automaticPort") as? Bool) ?? (serverPort == 41590) }
+        set { UserDefaults.standard.set(newValue, forKey: "lumina.server.automaticPort") }
+    }
+
+    func hostPort(automatic: Bool, custom: String) async throws -> Int {
+        let preferred = automatic ? (automaticPort ? serverPort : 41590) : Int(custom.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        return try await serverManager.selectedPort(preferred: preferred, automatic: automatic)
+    }
+
+    func verifyHostedLibrary() async throws -> String {
+        guard remote == nil, let client else { throw ConnectionFailure("请先连接素材库。") }
+        return try await client.verify(expectedRoot: serverManager.libraryPath)
+    }
+
     var localToken: String {
         if serverManager.connections.nas == nil { return apiToken }
         return UserDefaults.standard.string(forKey: Self.tokenDefaultsKey) ?? ""
@@ -545,6 +718,7 @@ final class AssetStore {
     }
 
     func connectRemote(_ entry: LibraryConnection) async throws {
+        guard importProgress == nil, !isTagging, migrations == 0 else { throw ConnectionFailure("请等当前素材任务完成后再切换。") }
         let target = try entry.remoteClient()
         let requestID = UUID()
         reloadID = requestID
@@ -562,6 +736,8 @@ final class AssetStore {
                      restart: Bool = false) async throws {
         let old = serverManager.connections
         let previous = (serverPort, apiToken, serverManager.localLibraryPath, serverManager.localCachePath)
+        let savedLocalKey = UserDefaults.standard.string(forKey: Self.tokenDefaultsKey)
+        guard importProgress == nil, !isTagging, migrations == 0 else { throw ConnectionFailure("请等当前素材任务完成后再切换。") }
         var next = old
         next.remoteID = nil
         let nas = entry.mode == .nas ? entry : nil
@@ -570,18 +746,12 @@ final class AssetStore {
             try await nas.verifyShare()
             let meta = nas.settingsRoot.appending(path: ".lumina")
             try FileManager.default.createDirectory(at: meta, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let dest = meta.appending(path: "api_token")
-            // Keep the browser extension paired, without putting its token on the share.
-            if !FileManager.default.fileExists(atPath: dest.path), !localToken.isEmpty {
-                guard FileManager.default.createFile(atPath: dest.path, contents: Data(localToken.utf8),
-                                                     attributes: [.posixPermissions: 0o600]) else {
-                    throw ConnectionFailure("无法初始化本机连接凭据")
-                }
-            }
+            // New shares receive their own machine-local credential from the server.
             next.put(nas)
         }
         try Task.checkCancellation()
         let switched = old.nas != nas
+        pairing.suspend()
         serverManager.connections = next
         let changed = saveConnectionSettings(
             port: port, token: nas == nil ? token : (serverManager.readTokenFromLibrary() ?? ""),
@@ -592,11 +762,14 @@ final class AssetStore {
             await runHost(changed: changed, restart: restart)
             guard isConnected else { throw ConnectionFailure(statusBanner ?? "素材库连接失败") }
             if old.remoteID != nil || switched { try next.save() }
+            publishCollector()
         } catch {
             serverManager.connections = old
             saveConnectionSettings(port: previous.0, token: previous.1, libraryPath: previous.2, cachePath: previous.3)
+            UserDefaults.standard.set(savedLocalKey, forKey: Self.tokenDefaultsKey)
             if changed || restart {
                 await runHost(changed: true, restart: true)
+                if old.remoteID != nil && !isConnected { await connectAndReload() }
             } else {
                 await connectAndReload()
             }
@@ -614,12 +787,53 @@ final class AssetStore {
         }
     }
 
+    private var updateReceipt: URL? {
+        let args = CommandLine.arguments
+        guard let flag = args.firstIndex(of: "--lumina-update"), args.count > flag + 2,
+              let stage = UUID(uuidString: args[flag + 1]), let nonce = UUID(uuidString: args[flag + 2]) else { return nil }
+        return Bundle.main.bundleURL.deletingLastPathComponent()
+            .appending(path: ".lumina-update-" + stage.uuidString).appending(path: nonce.uuidString)
+    }
+
+    func confirmUpdateIfRemote() {
+        // An offline remote library is independent of this installation.
+        if remote != nil, let receipt = updateReceipt {
+            try? Data("ready".utf8).write(to: receipt, options: .atomic)
+        }
+    }
+
+    func confirmLocalUpdate() async {
+        guard let receipt = updateReceipt else { return }
+        let info = try? await client?.health()
+        let ready = isConnected && info != nil && info?.libraryRoot == libraryRoot
+            && info?.version == Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        try? Data((ready ? "ready" : "failed").utf8).write(to: receipt, options: .atomic)
+    }
+
     func bootstrapAndConnect() async {
         if didBootstrap || remote != nil {
             await connectAndReload()
         } else {
             didBootstrap = true
-            await startServer()
+            do {
+                let port = try await serverManager.selectedPort(preferred: serverPort, automatic: automaticPort)
+                if port != serverPort {
+                    let previous = serverPort
+                    serverPort = port
+                    await runHost(changed: true, restart: false)
+                    if isConnected {
+                        UserDefaults.standard.set(port, forKey: Self.portDefaultsKey)
+                        automaticPort = true
+                    } else {
+                        serverPort = previous
+                    }
+                } else {
+                    await startServer()
+                }
+            } catch {
+                statusBanner = error.localizedDescription
+                isConnected = false
+            }
         }
         startAutoRefresh()
     }
@@ -633,25 +847,65 @@ final class AssetStore {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
                 guard !Task.isCancelled, let self, self.isConnected, let client = self.client else { continue }
-                guard !self.isTagging else { continue }
+                guard !self.isTagging, !self.isRefreshing, self.importProgress == nil else { continue }
                 do {
-                    let health = try await client.health()
-                    guard !Task.isCancelled else { return }
-                    let signatureChanged = health.librarySignature != nil && health.librarySignature != self.lastObservedLibrarySignature
-                    if self.lastObservedAssetCount == nil || (self.lastObservedLibrarySignature == nil && health.librarySignature != nil) {
-                        self.lastObservedAssetCount = health.totalAssets
-                        self.lastObservedLibrarySignature = health.librarySignature
-                    } else if signatureChanged || health.totalAssets != self.assets.count {
-                        await self.connectAndReload()
-                    }
-                    self.lastObservedAssetCount = health.totalAssets
-                    self.lastObservedLibrarySignature = health.librarySignature
+                    try await self.syncChanges(client)
                 } catch {
                     // Foreground connection actions own visible error messages.
                     // A transient polling failure must not clear the current grid.
                 }
             }
         }
+    }
+
+    private func syncChanges(_ client: LuminaClient) async throws {
+        let current = reloadID, previous = revision, root = libraryRoot
+        let health = try await client.health(since: previous, signature: lastObservedLibrarySignature)
+        guard current == reloadID, previous == revision, root == libraryRoot, !Task.isCancelled else { return }
+        let targetRoot = remote.map { "\($0.id)@\($0.address)/\(health.libraryRoot)" } ?? health.libraryRoot
+        guard targetRoot == root else { await connectAndReload(); return }
+        guard health.librarySignature != lastObservedLibrarySignature || health.totalAssets != assets.count
+                || health.revision != previous else { return }
+        guard let delta = health.delta else { await connectAndReload(); return }
+        let local = remote == nil ? health.libraryRoot : nil
+        let changed = delta.items.map { InspirationAsset(server: $0, libraryRoot: local) }
+        let deleted = Set(delta.removed)
+        let replaced = deleted.union(changed.map(\.id))
+        if !replaced.isEmpty {
+            // The SQL snapshot is already ordered by added_at DESC, id DESC.
+            // Sort just the incoming slice, then merge it into the visible data.
+            func newer(_ a: InspirationAsset, _ b: InspirationAsset) -> Bool {
+                a.addedAt == b.addedAt ? a.id > b.id : a.addedAt > b.addedAt
+            }
+            var pending = changed.sorted { newer($0, $1) }[...]
+            var next: [InspirationAsset] = []
+            next.reserveCapacity(assets.count + changed.count)
+            for item in assets where !replaced.contains(item.id) {
+                while let first = pending.first, newer(first, item) {
+                    next.append(pending.removeFirst())
+                }
+                next.append(item)
+            }
+            next.append(contentsOf: pending)
+            guard next.count == health.totalAssets else { await connectAndReload(); return }
+            clearPreviews(deleted)
+            assets = next
+            if let previewAssetID, deleted.contains(previewAssetID) { self.previewAssetID = nil }
+        }
+        guard assets.count == health.totalAssets else { await connectAndReload(); return }
+        customFolders = delta.folders.map(\.name)
+        lastObservedLibrarySignature = health.librarySignature
+        revision = health.revision
+        reconcileSelection()
+    }
+
+    func refreshLibrary(rebuild: Bool = false) async {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        defer { isRefreshing = false }
+        await connectAndReload(forceReindex: rebuild)
+        if isConnected { report((rebuild ? "已重建索引" : "已刷新") + " · \(assets.count) 项素材") }
+        else { report(statusBanner ?? "刷新失败", keep: true) }
     }
 
     func startServer() async {
@@ -702,20 +956,20 @@ final class AssetStore {
         }
     }
 
-    func loadAgentConfig() async -> Result<LuminaClient.AgentConfigInfo, Error> {
+    private func withAgentClient<T>(_ call: (LuminaClient) async throws -> T) async -> Result<T, Error> {
         guard let client else {
-            return .failure(NSError(
-                domain: "LuminaAgent",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "请先连接 Lumina 服务"]
-            ))
+            return .failure(NSError(domain: "LuminaAgent", code: 1,
+                                    userInfo: [NSLocalizedDescriptionKey: "请先连接 Lumina 服务"]))
         }
-        do {
+        do { return .success(try await call(client)) }
+        catch { return .failure(error) }
+    }
+
+    func loadAgentConfig() async -> Result<LuminaClient.AgentConfigInfo, Error> {
+        await withAgentClient { client in
             let info = try await client.getAgentConfig()
             activeAgentModel = info.model
-            return .success(info)
-        } catch {
-            return .failure(error)
+            return info
         }
     }
 
@@ -725,24 +979,14 @@ final class AssetStore {
         apiKey: String?,
         clearAPIKey: Bool
     ) async -> Result<LuminaClient.AgentModelsResult, Error> {
-        guard let client else {
-            return .failure(NSError(
-                domain: "LuminaAgent",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "请先连接 Lumina 服务"]
-            ))
-        }
-        do {
+        await withAgentClient { client in
             let trimmedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let result = try await client.fetchAgentModels(
+            return try await client.fetchAgentModels(
                 endpoint: endpoint.trimmingCharacters(in: .whitespacesAndNewlines),
                 protocolName: protocolName,
                 apiKey: (trimmedKey?.isEmpty == false) ? trimmedKey : nil,
                 clearAPIKey: clearAPIKey
             )
-            return .success(result)
-        } catch {
-            return .failure(error)
         }
     }
 
@@ -753,14 +997,7 @@ final class AssetStore {
         apiKey: String?,
         clearAPIKey: Bool
     ) async -> Result<LuminaClient.AgentConfigInfo, Error> {
-        guard let client else {
-            return .failure(NSError(
-                domain: "LuminaAgent",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "请先连接 Lumina 服务"]
-            ))
-        }
-        do {
+        await withAgentClient { client in
             let trimmedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
             let update = LuminaClient.AgentConfigUpdate(
                 endpoint: endpoint.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -772,16 +1009,14 @@ final class AssetStore {
             let saved = try await client.updateAgentConfig(update)
             activeAgentModel = saved.model
             statusBanner = "已更新 Agent 模型：\(saved.model)"
-            return .success(saved)
-        } catch {
-            return .failure(error)
+            return saved
         }
     }
 
     func copyServerToken() {
         let token = remote?.token ?? (apiToken.isEmpty ? (serverManager.readTokenFromLibrary() ?? "") : apiToken)
         guard !token.isEmpty else {
-            statusBanner = "未找到 API Token，请先启动后台服务"
+            statusBanner = "请先启动素材库服务以获取连接凭据"
             return
         }
         NSPasteboard.general.clearContents()
@@ -796,7 +1031,7 @@ final class AssetStore {
         }
         guard let client else {
             isConnected = false
-            statusBanner = "演示模式：请点击工具栏连接设置填入 API Token"
+            statusBanner = "当前为演示模式，请在设置中选择素材库并连接。"
             return
         }
         let requestID = UUID()
@@ -807,8 +1042,7 @@ final class AssetStore {
             }
             let result = try await client.loadLibrary()
             guard requestID == reloadID else { return }
-            if remote == nil && (serverManager.connections.nas != nil || libraryRoot != nil),
-               URL(fileURLWithPath: result.health.libraryRoot).standardizedFileURL.path != URL(fileURLWithPath: serverManager.libraryPath).standardizedFileURL.path {
+            if remote == nil, !ServerManager.sameDirectory(result.health.libraryRoot, serverManager.libraryPath) {
                 throw ConnectionFailure("当前端口上的服务使用了其他素材库，请核对目录和端口")
             }
             display(result)
@@ -820,7 +1054,7 @@ final class AssetStore {
                 return
             }
             isConnected = false
-            statusBanner = "API Token 无效，请在连接设置或菜单栏复制当前库的 Token"
+            statusBanner = remote == nil ? "本机凭据已失效，请在素材库设置中重新连接。" : "远程服务拒绝连接，请检查该服务的 API Token。"
         } catch {
             guard requestID == reloadID else { return }
             isConnected = false
@@ -839,8 +1073,19 @@ final class AssetStore {
 
     private func display(_ result: LuminaClient.Snapshot) {
         let health = result.health
+        verifiedRoot = health.libraryRoot
         let root = remote.map { "\($0.id)@\($0.address)/\(health.libraryRoot)" } ?? health.libraryRoot
-        if libraryRoot != root {
+        if libraryRoot == root {
+            let removed = Set(assets.map(\.id)).subtracting(result.items.map(\.id))
+            clearPreviews(removed)
+            if let previewAssetID, removed.contains(previewAssetID) { self.previewAssetID = nil }
+        } else {
+            dragPrefix = "lumina-assets:\(UUID().uuidString):"
+            activity.removeAll()
+            notice = nil
+            showActivity = false
+            drafts = NoteDrafts()
+            clearPreviews(Set(assets.map(\.id)))
             clearSelection()
             pendingDeletion = []
             taggingMessage = nil
@@ -853,17 +1098,16 @@ final class AssetStore {
         }
         libraryRoot = root
         activeAgentModel = health.vlmModel
-        if currentConnection == nil && serverManager.localLibraryPath != health.libraryRoot {
-            serverManager.localLibraryPath = health.libraryRoot
-        }
+
         if remote == nil && !serverManager.state.isRunning { serverManager.state = .runningExternal }
         let localRoot = remote == nil ? health.libraryRoot : nil
         assets = result.items.map { InspirationAsset(server: $0, libraryRoot: localRoot) }
-        lastObservedAssetCount = assets.count
+        revision = health.revision
         lastObservedLibrarySignature = health.librarySignature
         customFolders = result.folders.map(\.name)
         reconcileSelection(selectFirst: true)
         isConnected = true
+        publishCollector()
         statusBanner = "已连接\(connectionName) · 共 \(assets.count) 条素材"
     }
 
@@ -880,7 +1124,11 @@ final class AssetStore {
         let task = Task { [weak self] () -> NSImage? in
             guard let self else { return nil }
             let image = await self.loadThumbnailUncached(for: asset, root: root)
+            guard !Task.isCancelled else { return nil }
             self.thumbnailTasks.removeValue(forKey: asset.id)
+            guard let image, root == self.libraryRoot else { return nil }
+            self.thumbnailCache.setObject(image, forKey: key)
+            self.recordAspectRatio(of: image, for: asset)
             return image
         }
         thumbnailTasks[asset.id] = task
@@ -888,27 +1136,14 @@ final class AssetStore {
     }
 
     private func loadThumbnailUncached(for asset: InspirationAsset, root: String?) async -> NSImage? {
-        let key = asset.id as NSString
         if isConnected, let client {
             await thumbnailPermitPool.acquire()
-            let data: Data?
-            do {
-                data = try await client.mediaData(assetID: asset.id)
-            } catch {
-                data = nil
-            }
+            guard !Task.isCancelled, root == libraryRoot else { await thumbnailPermitPool.release(); return nil }
+            let data = try? await client.mediaData(assetID: asset.id)
             await thumbnailPermitPool.release()
-
             if let data {
-                let image = await Task.detached(priority: .userInitiated) {
-                    NSImage(data: data)
-                }.value
-                if let image {
-                    guard root == libraryRoot, !Task.isCancelled else { return nil }
-                    thumbnailCache.setObject(image, forKey: key)
-                    recordAspectRatio(of: image, for: asset)
-                    return image
-                }
+                let image = await Task.detached(priority: .userInitiated) { NSImage(data: data) }.value
+                if let image { return image }
             }
         }
 
@@ -916,30 +1151,55 @@ final class AssetStore {
         // video thumbnails with ffmpeg, but a packaged App may be running on a Mac
         // without Homebrew/ffmpeg. Generate a native AVFoundation frame locally as
         // a fallback so NAS videos still have a usable grid preview.
+        guard !Task.isCancelled, root == libraryRoot else { return nil }
         if asset.kind == .video, let videoURL = await loadVideoURL(for: asset) {
             let image = await Task.detached(priority: .userInitiated) {
                 await Self.videoPreviewImage(at: videoURL, maxPixelSize: 640)
             }.value
-            if let image {
-                guard root == libraryRoot, !Task.isCancelled else { return nil }
-                thumbnailCache.setObject(image, forKey: key)
-                recordAspectRatio(of: image, for: asset)
-                return image
-            }
+            if let image { return image }
         }
 
-        guard let localURL = asset.localURL, FileManager.default.fileExists(atPath: localURL.path) else {
-            return nil
-        }
-        let image = await Task.detached(priority: .userInitiated) {
+        guard !Task.isCancelled, root == libraryRoot, let localURL = asset.localURL,
+              asset.externalPath == nil || asset.externalOwner == LuminaClient.deviceID || !isConnected else { return nil }
+        return await Task.detached(priority: .userInitiated) {
             Self.downsampledImage(at: localURL, maxPixelSize: 640)
         }.value
-        if let image {
-            guard root == libraryRoot, !Task.isCancelled else { return nil }
-            thumbnailCache.setObject(image, forKey: key)
-            recordAspectRatio(of: image, for: asset)
+    }
+
+    struct MasonryEntry: Identifiable {
+        let asset: InspirationAsset
+        let aspectRatio: CGFloat
+        let centerY: CGFloat
+        var id: String { asset.id }
+    }
+
+    /// Greedy shortest-column placement using each asset's exact display aspect ratio
+    /// (zero cropping or distortion at any slider size).
+    func distributeMasonry(
+        spacing: CGFloat,
+        columnCount: Int,
+        columnWidth: CGFloat
+    ) -> [[MasonryEntry]] {
+        let items = filteredAssets
+        access(keyPath: \.resolvedAspectRatios)
+        if let cache = cachedLayout, cache.width == columnWidth, cache.spacing == spacing, cache.columns.count == columnCount {
+            return cache.columns
         }
-        return image
+        var columns = Array(repeating: [MasonryEntry](), count: columnCount)
+        var heights = Array(repeating: CGFloat(0), count: columnCount)
+
+        for asset in items {
+            let ratio = effectiveAspectRatio(for: asset)
+            let cardHeight = max(24, columnWidth / ratio)
+            var shortest = 0
+            for idx in 1..<columnCount where heights[idx] < heights[shortest] {
+                shortest = idx
+            }
+            columns[shortest].append(MasonryEntry(asset: asset, aspectRatio: ratio, centerY: heights[shortest] + cardHeight / 2))
+            heights[shortest] += cardHeight + spacing
+        }
+        cachedLayout = (columnWidth, spacing, columns)
+        return columns
     }
 
     func effectiveAspectRatio(for asset: InspirationAsset) -> CGFloat {
@@ -962,8 +1222,7 @@ final class AssetStore {
 
     func loadFullImage(for asset: InspirationAsset) async -> NSImage? {
         if asset.kind != .video,
-           let localURL = asset.localURL,
-           FileManager.default.fileExists(atPath: localURL.path) {
+           let localURL = asset.localURL, asset.externalPath == nil || asset.externalOwner == LuminaClient.deviceID || !isConnected {
             let full = await Task.detached(priority: .userInitiated) {
                 NSImage(contentsOf: localURL)
             }.value
@@ -981,7 +1240,8 @@ final class AssetStore {
 
     func loadVideoURL(for asset: InspirationAsset) async -> URL? {
         guard asset.kind == .video else { return nil }
-        if let localURL = asset.localURL, FileManager.default.fileExists(atPath: localURL.path) {
+        if let localURL = asset.localURL, asset.externalPath == nil || asset.externalOwner == LuminaClient.deviceID || !isConnected,
+           await Task.detached(operation: { FileManager.default.fileExists(atPath: localURL.path) }).value {
             return localURL
         }
         if let cached = videoPreviewURLs[asset.id], FileManager.default.fileExists(atPath: cached.path) {
@@ -990,10 +1250,19 @@ final class AssetStore {
         guard isConnected, let client else { return nil }
         let filenameURL = URL(fileURLWithPath: asset.filename)
         let ext = filenameURL.pathExtension.isEmpty ? "mp4" : filenameURL.pathExtension
+        let root = libraryRoot
         let tempURL = FileManager.default.temporaryDirectory
-            .appending(path: "lumina-video-preview-\(asset.id).\(ext)")
+            .appending(path: "lumina-video-preview-\(UUID().uuidString).\(ext)")
         do {
             _ = try await client.downloadMedia(assetID: asset.id, original: true, to: tempURL)
+            guard root == libraryRoot, !Task.isCancelled, order[asset.id] != nil else {
+                try? FileManager.default.removeItem(at: tempURL)
+                return nil
+            }
+            if let old = videoPreviewURLs[asset.id] {
+                try? FileManager.default.removeItem(at: tempURL)
+                return old
+            }
             videoPreviewURLs[asset.id] = tempURL
             return tempURL
         } catch {
@@ -1001,13 +1270,39 @@ final class AssetStore {
         }
     }
 
-    var previewAsset: InspirationAsset? {
-        guard let previewAssetID else { return nil }
-        return assets.first { $0.id == previewAssetID }
+    private var order: AssetOrder {
+        access(keyPath: \.assets)
+        if let cachedOrder { return cachedOrder }
+        let value = AssetOrder(assets)
+        cachedOrder = value
+        return value
     }
 
-    var selectedAsset: InspirationAsset? {
-        assets.first { $0.id == selectedAssetID }
+    var visibleOrder: AssetOrder {
+        let items = filteredAssets
+        if cachedResults == nil { return order }
+        if let cachedVisibleOrder { return cachedVisibleOrder }
+        let value = AssetOrder(items)
+        cachedVisibleOrder = value
+        return value
+    }
+
+    func asset(_ id: String) -> InspirationAsset? { order[id].map { assets[$0] } }
+    var previewAsset: InspirationAsset? { previewAssetID.flatMap { asset($0) } }
+    var selectedAsset: InspirationAsset? { selectedAssetID.flatMap { asset($0) } }
+
+    var selectedAssets: [InspirationAsset] { assets(matching: selectedAssetIDs) }
+
+    private func assets(matching ids: Set<String>) -> [InspirationAsset] {
+        guard !ids.isEmpty else { return [] }
+        if ids.count > assets.count / 8 { return assets.filter { ids.contains($0.id) } }
+        let order = order
+        return ids.compactMap { order[$0] }.sorted().map { assets[$0] }
+    }
+
+    func playlist(for id: String) -> (items: [InspirationAsset], index: Int?) {
+        if let index = visibleOrder[id] { return (filteredAssets, index) }
+        return (assets, order[id])
     }
 
     var facets: AssetFacets {
@@ -1043,11 +1338,14 @@ final class AssetStore {
 
         let selection = self.selection
         let minRating = self.minRating
-        let colorFilterHex = self.colorFilterHex
+        let target = colorFilterHex.flatMap { ColorSwatch(hex: $0, ratio: 0).rgb }
+        let filterByColor = colorFilterHex != nil
         var result = assets.filter { asset in
             switch selection {
             case .all:
                 break
+            case .favorites:
+                if !asset.favorite { return false }
             case .untagged:
                 if !asset.tags.isEmpty { return false }
             case .videos:
@@ -1060,9 +1358,8 @@ final class AssetStore {
 
             if asset.rating < minRating { return false }
 
-            if let colorHex = colorFilterHex {
-                let matched = asset.colors.contains { $0.ratio >= 0.05 && $0.isClose(to: colorHex) }
-                if !matched { return false }
+            if filterByColor {
+                guard let target, asset.colors.contains(where: { $0.ratio >= 0.05 && $0.isClose(to: target) }) else { return false }
             }
 
             if !terms.isEmpty {
@@ -1093,57 +1390,55 @@ final class AssetStore {
     }
 
     func reconcileSelection(selectFirst: Bool = false) {
-        let items = filteredAssets
-        let visible = Set(items.map(\.id))
-        selectedAssetIDs.formIntersection(visible)
-        if let id = selectedAssetID, !selectedAssetIDs.contains(id) { selectedAssetID = nil }
-        if selectedAssetID == nil {
-            selectedAssetID = items.first { selectedAssetIDs.contains($0.id) }?.id
-            if selectFirst, selectedAssetID == nil, let first = items.first { selectAsset(first.id) }
+        let order = visibleOrder
+        selectedAssetIDs = selectedAssetIDs.filter { order[$0] != nil }
+        if selectedAssetID.map(selectedAssetIDs.contains) != true {
+            selectedAssetID = order.first(in: selectedAssetIDs)
+            if selectFirst, selectedAssetID == nil, let first = order.ids.first { selectAsset(first) }
         }
-        if let anchor = lastClickedAssetID, !visible.contains(anchor) { lastClickedAssetID = selectedAssetID }
+        if let anchor = lastClickedAssetID, order[anchor] == nil { lastClickedAssetID = selectedAssetID }
     }
 
     func requestAgentTagging(ids: [String]? = nil) {
         guard !isTagging else { return }
         guard isConnected, let client else {
-            taggingMessage = "请先连接素材库并配置 Agent 模型"
+            report("请先连接素材库并配置 Agent 模型", keep: true)
             return
         }
         // Snapshot the selection before any result can change a filter or sort order.
         let chosen = ids.map(Set.init) ?? selectedAssetIDs
-        let items = assets.filter { chosen.contains($0.id) }.map { ($0.id, $0.filename) }
+        typealias Item = (id: String, filename: String, video: Bool)
+        let items: [Item] = assets(matching: chosen).map { ($0.id, $0.filename, $0.kind == .video) }
         guard !items.isEmpty else { return }
         let root = libraryRoot
         let previous = editTask
         let batch = UUID().uuidString
         isTagging = true
+        taggingProgress = 0
         failedTagIDs = []
         taggingMessage = "正在识别 0/\(items.count)"
         Task { @MainActor [self] in
-            defer { isTagging = false }
+            defer { isTagging = false; taggingProgress = nil; taggingMessage = nil }
             await previous?.value
             guard root == libraryRoot, isConnected else { taggingMessage = nil; return }
             var completed = 0, changed = 0
-            var firstError: String?
+            var errors: [String] = []
             var queue = items.makeIterator()
             typealias Response = (String, String, Result<LuminaClient.Recognition, Error>)
             await withTaskGroup(of: Response.self) { group in
-                func schedule(_ item: (String, String)) {
+                func schedule(_ item: Item) {
                     group.addTask {
                         var attempt = 0
                         while true {
                             do {
-                                let result = try await client.recognize(assetID: item.0, batchID: batch)
-                                return (item.0, item.1, .success(result))
+                                let result = try await client.recognize(assetID: item.id, batchID: batch, video: item.video)
+                                return (item.id, item.filename, .success(result))
                             } catch {
-                                guard attempt < 3, Self.isRetryableAgentError(error) else {
-                                    return (item.0, item.1, .failure(error))
+                                guard !item.video, !Task.isCancelled, attempt < 2, Self.isRetryableAgentError(error) else {
+                                    return (item.id, item.filename, .failure(error))
                                 }
                                 attempt += 1
-                                // A 409 commonly means an automatic tagger finished
-                                // while this request was being analyzed. Re-run the
-                                // analysis after a short backoff with a fresh snapshot.
+                                // Model retries belong to the backend. Retry transport failures only.
                                 try? await Task.sleep(for: .seconds(Double(attempt * 2)))
                             }
                         }
@@ -1162,27 +1457,27 @@ final class AssetStore {
                     case .success(let response):
                         if response.changed { changed += 1 }
                         let item = InspirationAsset(server: response.asset, libraryRoot: remote == nil ? root : nil)
-                        if let current = assets.first(where: { $0.id == id }), item.id == id,
+                        if let current = asset(id), item.id == id,
                            item.modifiedAt >= current.modifiedAt {
                             replaceAsset(item)
                         }
                     case .failure(let error):
                         failedTagIDs.append(id)
-                        if firstError == nil { firstError = "\(filename) · \(error.localizedDescription)" }
+                        errors.append("\(filename) · \(error.localizedDescription)")
                     }
+                    taggingProgress = Double(completed) / Double(items.count)
                     taggingMessage = "正在识别 \(completed)/\(items.count) · 已写入 \(changed) 项"
                     if let item = queue.next() { schedule(item) }
                 }
             }
             guard root == libraryRoot else { return }
-            guard isConnected else { taggingMessage = "连接中断，重新连接后请核对已写入的素材"; return }
+            guard isConnected else { report("连接中断，重新连接后请核对已写入的素材", keep: true); return }
             var message = "已更新 \(changed) 项"
             let unchanged = completed - changed - failedTagIDs.count
             if unchanged > 0 { message += " · 无变化 \(unchanged) 项" }
-            if let firstError { message += " · 失败 \(failedTagIDs.count) 项 · \(firstError)" }
+            if let firstError = errors.first { message += " · 失败 \(failedTagIDs.count) 项 · \(firstError)" }
             else if changed > 0 { message += " · ⌘⌥Z 撤销" }
-            taggingMessage = message
-            statusBanner = message
+            report("Agent · " + message, errors: errors)
         }
     }
 
@@ -1190,16 +1485,19 @@ final class AssetStore {
         if let clientError = error as? LuminaClient.ClientError,
            case .badStatus(let code, let detail) = clientError {
             let lower = detail.lowercased()
-            if code == 429 && (lower.contains("quota") || lower.contains("billing") || lower.contains("exceeded")) {
+            if code == 503 || lower.contains("quota") || lower.contains("billing") || lower.contains("exceeded") {
                 return false
             }
-            return code == 0 || code == 408 || code == 409 || code == 425 || code == 429 || (500...599).contains(code)
+            return code == 0 || code == 408 || code == 425 || code == 429 || (500...599).contains(code)
         }
         if let urlError = error as? URLError {
             return [.timedOut, .cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet].contains(urlError.code)
         }
-        let message = error.localizedDescription
-        return message.contains("识别期间标签、分类或描述已更改")
+        return false
+    }
+
+    func toggleFavorite(_ asset: InspirationAsset) {
+        edit(asset.id, .init(setFavorite: !asset.favorite))
     }
 
     func updateRating(for assetID: String, rating: Int) {
@@ -1216,7 +1514,7 @@ final class AssetStore {
     }
 
     func updateNotes(_ notes: String, for assetID: String) {
-        edit(assetID, .init(setNotes: notes), message: "备注已保存")
+        edit(assetID, .init(setNotes: notes), message: isConnected ? "备注已保存" : "演示模式 · 备注仅在当前窗口保留")
     }
 
     // Preserve the ordering of rapid edits and prevent an older response replacing a newer one.
@@ -1233,25 +1531,27 @@ final class AssetStore {
                 do {
                     let updated = try await client.patchAsset(id: id, patch: patch)
                     guard root == libraryRoot else { return }
+                    if let notes = patch.setNotes { drafts.acknowledge(id, saved: notes) }
                     replaceAsset(InspirationAsset(server: updated, libraryRoot: remote == nil ? root : nil))
-                    if let message { statusBanner = message }
+                    if let message { report(message) }
                 } catch {
-                    statusBanner = "更新素材失败：\(error.localizedDescription)"
+                    guard root == libraryRoot else { return }
+                    report("更新素材失败 · \(error.localizedDescription)", keep: true, assetID: id)
                 }
             }
             return
         }
-        guard let idx = assets.firstIndex(where: { $0.id == id }) else { return }
+        guard var asset = asset(id) else { return }
         pushUndoSnapshot()
-        var asset = assets[idx]
         if let tags = patch.addTags { asset.tags = Self.normalizeTags(asset.tags + tags) }
         if let tags = patch.removeTags { asset.tags.removeAll { tags.contains($0) } }
         if let folders = patch.setFolders { asset.folders = folders }
         if let caption = patch.setAICaption { asset.aiCaption = caption }
+        if let favorite = patch.setFavorite { asset.favorite = favorite }
         if let rating = patch.setRating { asset.rating = rating }
-        if let notes = patch.setNotes { asset.notes = notes }
-        assets[idx] = asset
-        if let message { statusBanner = message }
+        if let notes = patch.setNotes { asset.notes = notes; drafts.acknowledge(id, saved: notes) }
+        replaceAsset(asset)
+        if let message { report(message) }
     }
 
     func isAssetSelected(_ id: String) -> Bool {
@@ -1260,10 +1560,11 @@ final class AssetStore {
 
     func selectAsset(_ id: String, toggle: Bool = false, extendRange: Bool = false) {
         if extendRange, let anchor = lastClickedAssetID {
-            let ordered = filteredAssets.map(\.id)
-            if let a = ordered.firstIndex(of: anchor), let b = ordered.firstIndex(of: id) {
-                let slice = ordered[min(a, b)...max(a, b)]
-                selectedAssetIDs.formUnion(slice)
+            let order = visibleOrder
+            if let a = order[anchor], let b = order[id] {
+                let slice = order.ids[min(a, b)...max(a, b)]
+                if toggle { selectedAssetIDs.formUnion(slice) }
+                else { selectedAssetIDs = Set(slice) }
                 selectedAssetID = id
                 return
             }
@@ -1287,7 +1588,7 @@ final class AssetStore {
     }
 
     func selectAllFiltered() {
-        let ids = filteredAssets.map(\.id)
+        let ids = visibleOrder.ids
         selectedAssetIDs = Set(ids)
         selectedAssetID = ids.first
         lastClickedAssetID = ids.first
@@ -1301,7 +1602,8 @@ final class AssetStore {
 
     func dragIDs(for assetID: String) -> [String] {
         if selectedAssetIDs.contains(assetID), selectedAssetIDs.count > 1 {
-            return Array(selectedAssetIDs)
+            let order = visibleOrder
+            return selectedAssetIDs.sorted { (order[$0] ?? .max) < (order[$1] ?? .max) }
         }
         return [assetID]
     }
@@ -1327,7 +1629,7 @@ final class AssetStore {
         let name = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard canEdit, name != old else { return }
         if let name, name.isEmpty || name.contains("/") || name.contains("\\") || name.unicodeScalars.count > 64 {
-            statusBanner = "文件夹名称需为 1 到 64 个字符，不能包含 / 或 \\"
+            report("文件夹名称需为 1 到 64 个字符，不能包含 / 或 \\", keep: true)
             return
         }
         let root = libraryRoot
@@ -1350,13 +1652,14 @@ final class AssetStore {
                     }
                     assets = updated
                     if selection == .folder(old) { selection = name.map(SidebarDestination.folder) ?? .all }
-                    statusBanner = name.map { "已重命名文件夹为「\($0)」" } ?? "已删除分类「\(old)」（素材已保留）"
+                    report(name.map { "已重命名文件夹为「\($0)」" } ?? "已删除分类「\(old)」（素材已保留）")
                 } else if let name {
-                    statusBanner = "已新建文件夹「\(name)」"
+                    report("已新建文件夹「\(name)」")
                     if !ids.isEmpty { moveAssets(ids, toFolder: name) }
                 }
             } catch {
-                statusBanner = "更新文件夹失败：\(error.localizedDescription)"
+                guard root == libraryRoot else { return }
+                report("更新文件夹失败 · \(error.localizedDescription)", keep: true)
             }
         }
     }
@@ -1368,7 +1671,7 @@ final class AssetStore {
         guard canEdit, !ids.isEmpty, !target.isEmpty, target != source else { return }
 
         var changes: [String: [String]] = [:]
-        for item in assets where ids.contains(item.id) {
+        for item in assets(matching: ids) {
             let remaining = source.map { src in item.folders.filter { $0 != src } } ?? []
             changes[item.id] = Self.uniqueFolders(remaining + [target])
         }
@@ -1403,12 +1706,12 @@ final class AssetStore {
                 assets = updated
             }
             if moved > 0, !customFolders.contains(target) { customFolders.append(target) }
-            statusBanner = "已移动 \(moved)/\(changes.count) 个素材到「\(target)」" + (failure.map { "，失败原因：\($0)" } ?? "")
+            report("已移动 \(moved)/\(changes.count) 个素材到「\(target)」" + (failure.map { "，失败原因：\($0)" } ?? ""), keep: failure != nil)
         }
     }
 
     func toggleFolder(_ folder: String, forAssetID id: String) {
-        guard let asset = assets.first(where: { $0.id == id }) else { return }
+        guard let asset = asset(id) else { return }
         if asset.folders.contains(folder) {
             removeFolder(folder, fromAssetID: id)
         } else {
@@ -1417,7 +1720,7 @@ final class AssetStore {
     }
 
     func removeFolder(_ folder: String, fromAssetID id: String) {
-        guard let asset = assets.first(where: { $0.id == id }) else { return }
+        guard let asset = asset(id) else { return }
         edit(id, .init(setFolders: asset.folders.filter { $0 != folder }), message: "已从「\(folder)」移除")
     }
 
@@ -1441,60 +1744,67 @@ final class AssetStore {
                 }
                 guard root == libraryRoot else { return }
                 removeFromList(deleted)
-                statusBanner = "已删除 \(deleted.count)/\(targets.count) 个素材" + (failure.map { "，失败原因：\($0)" } ?? "")
+                report("已删除 \(deleted.count)/\(targets.count) 个素材" + (failure.map { "，失败原因：\($0)" } ?? ""), keep: failure != nil)
             }
         } else {
             pushUndoSnapshot()
             removeFromList(targets)
-            statusBanner = "已删除 \(targets.count) 个素材（演示模式）"
+            report("已删除 \(targets.count) 个素材（演示模式）")
         }
     }
 
+    nonisolated private static func retireSource(_ url: URL, expectedHash: String) throws {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var opened = stat(), current = stat()
+        guard fstat(file.fileDescriptor, &opened) == 0 else { throw ConnectionFailure("无法确认原件身份") }
+        var digest = SHA256()
+        while let data = try file.read(upToCount: 1024 * 1024), !data.isEmpty { digest.update(data: data) }
+        guard digest.finalize().map({ String(format: "%02x", $0) }).joined() == expectedHash,
+              lstat(url.path, &current) == 0, opened.st_ino == current.st_ino, opened.st_dev == current.st_dev,
+              opened.st_size == current.st_size, opened.st_mtimespec.tv_sec == current.st_mtimespec.tv_sec,
+              opened.st_mtimespec.tv_nsec == current.st_mtimespec.tv_nsec else {
+            throw ConnectionFailure("原件已被替换")
+        }
+        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+    }
+
     func migrateAssets(_ ids: [String]) {
-        guard canEdit, isConnected, let client else {
-            statusBanner = "请先连接本机素材库后迁移"
-            return
-        }
-        var seenIDs = Set<String>()
-        let requested = ids.filter { seenIDs.insert($0).inserted }
-        let targets = requested.compactMap { id in assets.first(where: { $0.id == id }) }
-        let externalTargets = targets.filter { $0.externalPath?.isEmpty == false }
-        guard !targets.isEmpty else { return }
-        guard !externalTargets.isEmpty else {
-            statusBanner = "所选素材已在素材库"
-            return
-        }
+        guard canEdit, isConnected, !isMigrating, let client else { return }
+        guard remote == nil else { report("请在原件所在的 Mac 上执行迁移", keep: true); return }
+        let chosen = Set(ids)
+        let targets = assets(matching: chosen).filter { $0.externalPath != nil }
+        guard !targets.isEmpty else { report("所选素材已在素材库"); return }
         let root = libraryRoot
         migrations += 1
         Task {
-            defer { migrations -= 1 }
-            var migrated = 0
+            defer { migrations -= 1; migrationProgress = nil; migrationLabel = nil }
+            var migrated = 0, retained = 0
             var failures: [String] = []
-            for asset in externalTargets {
-                guard root == libraryRoot, isConnected else { break }
-                let sourceURL = asset.externalPath.flatMap { URL(fileURLWithPath: $0) }
-                do {
-                    let updated = try await client.migrateAsset(id: asset.id, sourceURL: sourceURL)
-                    guard root == libraryRoot else { return }
-                    replaceAsset(InspirationAsset(server: updated, libraryRoot: remote == nil ? root : nil))
-                    migrated += 1
-                    if let sourceURL, FileManager.default.fileExists(atPath: sourceURL.path) {
-                        do {
-                            try FileManager.default.removeItem(at: sourceURL)
-                        } catch {
-                            failures.append("\(asset.filename)：原文件未删除（\(error.localizedDescription)）")
-                        }
-                    }
-                } catch {
-                    failures.append("\(asset.filename)：\(error.localizedDescription)")
+            for (index, asset) in targets.enumerated() {
+                guard root == libraryRoot, isConnected else { return }
+                migrationProgress = Double(index) / Double(targets.count)
+                migrationLabel = "正在迁移 \(index + 1)/\(targets.count) · \(asset.filename)"
+                guard let url = asset.localURL, let hash = asset.contentHash, !hash.isEmpty else {
+                    failures.append("\(asset.filename) 请在来源设备核对原件")
+                    continue
                 }
+                do {
+                    let updated = try await client.migrateAsset(id: asset.id, sourceURL: url, expectedHash: hash)
+                    guard root == libraryRoot else { return }
+                    replaceAsset(InspirationAsset(server: updated, libraryRoot: root))
+                    migrated += 1
+                    if asset.externalOwner == LuminaClient.deviceID {
+                        do { try await Task.detached { try Self.retireSource(url, expectedHash: hash) }.value }
+                        catch { retained += 1 }
+                    } else { retained += 1 }
+                } catch { failures.append("\(asset.filename) · \(error.localizedDescription)") }
             }
             guard root == libraryRoot else { return }
-            let skipped = targets.count - externalTargets.count
-            var message = "已迁移 \(migrated) 个素材"
-            if skipped > 0 { message += "，\(skipped) 个已在素材库" }
-            if !failures.isEmpty { message += "，失败 \(failures.count)：\(failures.joined(separator: "；"))" }
-            statusBanner = message
+            var message = "已迁移 \(migrated)/\(targets.count) 项"
+            if retained > 0 { message += " · \(retained) 项保留了原件，请核对来源或权限" }
+            if let first = failures.first { message += " · 失败 \(failures.count) 项，\(first)" }
+            report(message, errors: failures, keep: retained > 0)
         }
     }
 
@@ -1502,11 +1812,19 @@ final class AssetStore {
         migrateAssets([id])
     }
 
-    private func removeFromList(_ ids: Set<String>) {
+    func clearPreviews(_ ids: Set<String>) {
+        failedTagIDs.removeAll { ids.contains($0) }
         for id in ids {
+            drafts.remove(id)
+            thumbnailTasks.removeValue(forKey: id)?.cancel()
+            if let url = videoPreviewURLs.removeValue(forKey: id) { try? FileManager.default.removeItem(at: url) }
             thumbnailCache.removeObject(forKey: id as NSString)
             resolvedAspectRatios.removeValue(forKey: id)
         }
+    }
+
+    private func removeFromList(_ ids: Set<String>) {
+        clearPreviews(ids)
         assets.removeAll { ids.contains($0.id) }
         if let previewAssetID, ids.contains(previewAssetID) { self.previewAssetID = nil }
         reconcileSelection(selectFirst: true)
@@ -1523,19 +1841,19 @@ final class AssetStore {
                 do {
                     if let summary = try await client.undoLast() {
                         await connectAndReload()
-                        statusBanner = "已撤销：\(summary)"
+                        report("已撤销：\(summary)")
                     } else {
-                        statusBanner = "没有可撤销的操作"
+                        report("没有可撤销的操作")
                     }
                 } catch {
-                    statusBanner = "撤销失败：\(error.localizedDescription)"
+                    report("撤销失败：\(error.localizedDescription)")
                 }
             }
             return
         }
         guard let previous = undoStack.popLast() else { return }
         assets = previous
-        statusBanner = "已撤销上一次修改"
+        report("已撤销上一次修改")
     }
 
     func importLocalFiles() {
@@ -1549,206 +1867,145 @@ final class AssetStore {
     }
 
     func importURLs(_ urls: [URL], folder: String? = nil, preserveOriginal: Bool = false) {
-        guard canEdit else { return }
-        let fileURLs = urls.filter(\.isFileURL)
-        guard !fileURLs.isEmpty else { return }
-        importProgress = 0
-        importProgressLabel = "准备导入 \(fileURLs.count) 个素材"
-        if isConnected, let client {
-            let root = libraryRoot
-            Task { @MainActor [self] in
-                defer {
+        let files = urls.filter(\.isFileURL)
+        enqueueImport(count: files.count, folder: folder) { .file(files[$0], preserve: preserveOriginal) }
+    }
+
+    func importDrops(_ drops: [MediaDrop], folder: String?) {
+        enqueueImport(count: drops.count, folder: folder) { try await drops[$0].resolve() }
+    }
+
+    private func enqueueImport(count: Int, folder: String?, source: @escaping @Sendable (Int) async throws -> ImportSource) {
+        guard count > 0, canEdit else { return }
+        guard !stopAfterCurrent else {
+            report("正在停止导入，请在停止后重新拖入", keep: true)
+            return
+        }
+        let root = libraryRoot, previous = importTask
+        if previous == nil {
+            stopAfterCurrent = false
+            remainingImports = 0
+            importProgress = 0
+            importProgressLabel = "准备导入 \(count) 项"
+        }
+        remainingImports += count
+        let batch = UUID()
+        queuedImportID = batch
+        importTask = Task {
+            await previous?.value
+            activeImportID = batch
+            defer {
+                activeImportID = nil
+                if queuedImportID == batch {
+                    importTask = nil
+                    queuedImportID = nil
+                    remainingImports = 0
+                    stopAfterCurrent = false
                     importProgress = nil
                     importProgressLabel = nil
                 }
-                var imported = 0
-                var lastError: String?
-                var lastImport: LuminaClient.ImportEnvelope?
-                for (index, url) in fileURLs.enumerated() {
-                    if remote == nil {
-                        importProgress = (Double(index) + 0.02) / Double(fileURLs.count)
-                        importProgressLabel = "正在导入 \(index + 1)/\(fileURLs.count) · \(url.lastPathComponent)"
-                    }
-                    do {
-                        guard root == libraryRoot, isConnected else { return }
-                        let result: LuminaClient.ImportEnvelope
-                        if remote != nil {
-                            result = try await client.upload(url, folder: folder, progress: { [self] value in
-                                Task { @MainActor [self] in
-                                    updateImportTransferProgress(value, index: index, total: fileURLs.count, filename: url.lastPathComponent)
-                                }
-                            })
-                        } else {
-                            result = try await client.importLocal(path: url.path, folder: folder, preserveOriginal: preserveOriginal)
-                        }
-                        lastImport = result
-                        if remote == nil {
-                            importProgress = (Double(index) + 0.9) / Double(fileURLs.count)
-                            importProgressLabel = "正在完成 \(index + 1)/\(fileURLs.count) · \(url.lastPathComponent)"
-                        }
-                        if result.status == "duplicate" {
-                            lastError = "跳过重复素材：\(url.lastPathComponent)"
-                        } else {
-                            imported += 1
-                        }
-                    } catch {
-                        lastError = "导入 \(url.lastPathComponent) 失败：\(error.localizedDescription)"
-                    }
-                    importProgress = Double(index + 1) / Double(fileURLs.count)
-                    importProgressLabel = "正在导入 \(index + 1)/\(fileURLs.count)"
-                }
-                guard root == libraryRoot else { return }
-                if let lastImport {
-                    let visible = await reloadImportedAsset(lastImport, root: root)
-                    if !visible {
-                        lastError = (lastError.map { $0 + "，" } ?? "") + "上传完成但列表暂未返回"
-                    }
-                }
-                let summary = "已导入 \(imported) 个素材到\(connectionName)"
-                statusBanner = summary + (lastError.map { "，\($0)" } ?? "")
-                importProgress = nil
-                importProgressLabel = nil
-            }
-            return
-        }
-
-        Task {
-            defer {
-                importProgress = nil
-                importProgressLabel = nil
-            }
-            for (index, url) in fileURLs.enumerated() {
-                let item = await Self.buildLocalPreviewAsset(from: url)
-                guard !isConnected, libraryRoot == nil else { return }
-                assets.insert(item, at: 0)
-                selectAsset(item.id)
-                importProgress = Double(index + 1) / Double(fileURLs.count)
-                importProgressLabel = "正在准备 \(index + 1)/\(fileURLs.count)"
-            }
-            statusBanner = "已在演示模式添加 \(fileURLs.count) 个素材（连接本地服务后可持久化与提取主色）"
-            importProgress = nil
-            importProgressLabel = nil
-        }
-    }
-
-    func importDroppedURLs(_ urls: [URL], folder: String? = nil) {
-        guard canEdit else { return }
-        let candidates = urls.filter { !$0.isFileURL && ["http", "https"].contains($0.scheme?.lowercased() ?? "") }
-        guard !candidates.isEmpty else { return }
-        guard isConnected, let client else {
-            statusBanner = "请先连接素材库后再从浏览器拖入图片"
-            return
-        }
-        let root = libraryRoot
-        importProgress = 0
-        importProgressLabel = "准备导入 \(candidates.count) 个浏览器素材"
-        Task { @MainActor [self] in
-            defer {
-                importProgress = nil
-                importProgressLabel = nil
-            }
-            var imported = 0
-            var lastError: String?
-            var lastImport: LuminaClient.ImportEnvelope?
-            for (index, url) in candidates.enumerated() {
-                do {
-                    guard root == libraryRoot, isConnected else { return }
-                    let result = try await client.ingestRemote(mediaURL: url, sourceURL: url, pageURL: url, folder: folder)
-                    lastImport = result
-                    if result.status == "duplicate" {
-                        lastError = "跳过重复素材：\(url.lastPathComponent)"
-                    } else {
-                        imported += 1
-                    }
-                } catch {
-                    lastError = "导入浏览器图片失败：\(error.localizedDescription)"
-                }
-                importProgress = Double(index + 1) / Double(candidates.count)
-                importProgressLabel = "正在导入 \(index + 1)/\(candidates.count)"
             }
             guard root == libraryRoot else { return }
-            if let lastImport {
-                let visible = await reloadImportedAsset(lastImport, root: root)
-                if !visible { lastError = (lastError.map { $0 + "，" } ?? "") + "上传完成但列表暂未返回" }
+            if stopAfterCurrent {
+                if notice == nil { report("已停止导入") }
+                return
             }
-            statusBanner = "已从浏览器导入 \(imported) 个素材" + (lastError.map { "，\($0)" } ?? "")
-            importProgress = nil
-            importProgressLabel = nil
-        }
-    }
-
-    func importDroppedData(_ data: Data, filename: String, folder: String? = nil) {
-        guard canEdit else { return }
-        guard isConnected, let client else {
-            statusBanner = "请先连接素材库后再从浏览器拖入图片"
-            return
-        }
-        let root = libraryRoot
-        let trimmedName = filename.trimmingCharacters(in: .whitespacesAndNewlines)
-        let safeName = trimmedName.isEmpty
-            ? "import-\(String(UUID().uuidString.prefix(8)).lowercased()).png" : trimmedName
-        importProgress = 0
-        importProgressLabel = "正在上传 \(safeName)"
-        Task { @MainActor [self] in
-            defer {
-                importProgress = nil
-                importProgressLabel = nil
-            }
-            do {
-                let result = try await client.upload(data: data, filename: safeName, folder: folder, progress: { [self] value in
-                    Task { @MainActor [self] in
-                        updateImportTransferProgress(value, index: 0, total: 1, filename: safeName)
+            let connected = isConnected
+            let target = connected ? client : nil
+            var imported = 0, duplicates = 0, errors: [String] = []
+            var saved: [String] = []
+            var lastDuplicate: String?
+            for index in 0..<count {
+                if stopAfterCurrent { break }
+                defer { remainingImports -= 1 }
+                guard root == libraryRoot, connected == isConnected else { return }
+                importProgress = Double(index) / Double(count)
+                var itemName = "第 \(index + 1) 项"
+                importProgressLabel = "正在读取 \(index + 1)/\(count)"
+                do {
+                    let item = try await source(index)
+                    guard root == libraryRoot, connected == isConnected else { return }
+                    guard let target else {
+                        guard case .file(let url, _) = item, !connected, root == nil else { throw ConnectionFailure("请先连接素材库") }
+                        let asset = await Self.buildLocalPreviewAsset(from: url)
+                        guard !isConnected else { return }
+                        assets.insert(asset, at: 0)
+                        selectAsset(asset.id)
+                        imported += 1
+                        continue
                     }
-                })
-                guard root == libraryRoot, !Task.isCancelled else { return }
-                let visible = await reloadImportedAsset(result, root: root)
-                if result.status == "duplicate" {
-                    statusBanner = visible ? "已定位重复素材：\(result.filename)" : "跳过重复素材：\(safeName)"
-                } else if visible {
-                    statusBanner = "已从浏览器导入 1 个素材：\(result.filename)"
-                } else {
-                    statusBanner = "上传完成但素材列表暂未返回，请再次刷新"
+                    let name: String
+                    switch item {
+                    case .file(let url, _), .link(let url): name = url.lastPathComponent
+                    case .bytes(_, let filename): name = filename
+                    }
+                    if !name.isEmpty { itemName = name }
+                    importProgressLabel = "导入 \(index + 1)/\(count) · \(name)"
+                    let progress: @Sendable (Double) -> Void = { [self] value in
+                        Task { @MainActor in
+                            guard self.activeImportID == batch, let current = self.importProgress else { return }
+                            let next = (Double(index) + min(0.98, value)) / Double(count)
+                            if next > current { self.importProgress = next }
+                        }
+                    }
+                    let result: LuminaClient.ImportEnvelope
+                    switch item {
+                    case .file(let url, let preserve):
+                        let scoped = url.startAccessingSecurityScopedResource()
+                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                        if remote != nil || !preserve {
+                            result = try await target.upload(url, folder: folder, progress: progress)
+                        } else {
+                            result = try await target.importLocal(path: url.path, folder: folder, preserveOriginal: true)
+                        }
+                    case .link(let url):
+                        result = try await target.ingestRemote(mediaURL: url, sourceURL: url, pageURL: url, folder: folder)
+                    case .bytes(let data, let filename):
+                        result = try await target.upload(data: data, filename: filename, folder: folder, progress: progress)
+                    }
+                    if result.status == "duplicate" {
+                        duplicates += 1
+                        lastDuplicate = result.duplicateOf ?? result.id
+                    } else {
+                        imported += 1
+                        saved.append(result.id)
+                    }
+                } catch { errors.append("\(itemName) · \(error.localizedDescription)") }
+                importProgress = Double(index + 1) / Double(count)
+            }
+            guard root == libraryRoot else { return }
+            if let target, imported + duplicates > 0 {
+                importProgressLabel = "正在核对入库结果"
+                do { try await syncChanges(target) } catch { await connectAndReload() }
+                guard root == libraryRoot else { return }
+                if saved.contains(where: { order[$0] == nil }) { await connectAndReload() }
+                guard root == libraryRoot else { return }
+            }
+            var message = connected ? "新增 \(imported) 项" : "演示模式 · 预览 \(imported) 项，未保存"
+            if let folder, imported > 0, connected { message += " · \(folder)" }
+            if stopAfterCurrent && remainingImports > 0 { message += " · 已停止，剩余 \(remainingImports) 项未处理" }
+            if duplicates > 0 { message += " · 重复 \(duplicates) 项" }
+            if let first = errors.first { message += " · 失败 \(errors.count) 项，\(first)" }
+            var hidden: String?
+            if let id = saved.last ?? lastDuplicate {
+                if visibleOrder[id] != nil { selectAsset(id) }
+                else if let item = asset(id) {
+                    hidden = id
+                    message += " · 当前筛选未显示，所在分类为" + (item.folders.isEmpty ? "未分类" : item.folders.joined(separator: "、"))
                 }
-            } catch {
-                statusBanner = "导入浏览器图片失败：\(error.localizedDescription)"
+                let missing = Set(saved).count { order[$0] == nil }
+                if missing > 0 { message += " · \(missing) 项待刷新核对" }
             }
-            importProgress = nil
-            importProgressLabel = nil
+            report(message, errors: errors, keep: hidden != nil || stopAfterCurrent, assetID: hidden ?? saved.last ?? lastDuplicate)
         }
-    }
-
-    private func updateImportTransferProgress(_ value: Double, index: Int, total: Int, filename: String) {
-        let safeTotal = max(1, total)
-        let completed = min(1, max(0, value))
-        importProgress = (Double(index) + completed) / Double(safeTotal)
-        if completed >= 0.999 {
-            importProgressLabel = "已上传，正在入库 · \(filename)"
-        } else {
-            importProgressLabel = "正在上传 \(index + 1)/\(safeTotal) · \(filename)"
-        }
-    }
-
-    private func reloadImportedAsset(_ result: LuminaClient.ImportEnvelope, root: String?) async -> Bool {
-        let targetID = result.duplicateOf ?? result.id
-        for attempt in 0..<3 {
-            guard root == libraryRoot else { return false }
-            await connectAndReload()
-            guard root == libraryRoot else { return false }
-            if assets.contains(where: { $0.id == targetID }) {
-                selectAsset(targetID)
-                return true
-            }
-            if attempt < 2 {
-                try? await Task.sleep(for: .milliseconds(250))
-            }
-        }
-        return false
     }
 
     private func replaceAsset(_ updated: InspirationAsset) {
-        if let idx = assets.firstIndex(where: { $0.id == updated.id }) {
-            assets[idx] = updated
-        }
+        let currentOrder = order
+        guard let index = currentOrder[updated.id] else { return }
+        assets[index] = updated
+        // Metadata may change the filtered order, but never the backing ID sequence.
+        cachedOrder = currentOrder
     }
 
     private func pushUndoSnapshot() {

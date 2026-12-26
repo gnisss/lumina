@@ -5,166 +5,79 @@ import UniformTypeIdentifiers
 
 struct MainSplitView: View {
     @Environment(AssetStore.self) private var store
-    @State private var showInspector = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var sidebar = true
+    @State private var details = false
+    @AppStorage("lumina.appearance.library") private var theme = "system"
+    @AppStorage("lumina.appearance.review") private var reviewTheme = "dark"
+    @Namespace private var hero
+
+    private var appearance: ColorScheme? {
+        switch store.previewAssetID == nil ? theme : reviewTheme {
+        case "light": .light
+        case "dark": .dark
+        default: nil
+        }
+    }
+
+    private var workspace: some View {
+        VStack(spacing: 0) {
+            WorkspaceHeader(sidebar: $sidebar, details: $details, appearance: $theme)
+            UpdateBanner()
+            LibraryControls()
+            AssetGridCanvasView(details: $details, hero: hero)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if store.selectedAssetIDs.count > 1 {
+                MultiSelectActionBar()
+                    .padding(.horizontal, 20).padding(.vertical, 9)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+    }
 
     var body: some View {
         @Bindable var bindableStore = store
-
-        NavigationSplitView {
-            SidebarView(selection: $bindableStore.selection)
-                .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 280)
-        } detail: {
-            ZStack(alignment: .bottom) {
-                AssetGridCanvasView()
-
-                VStack(spacing: 10) {
-                    if let progress = store.importProgress, let label = store.importProgressLabel {
-                        HStack(spacing: 10) {
-                            if progress > 0.001 {
-                                ProgressView(value: progress)
-                                    .frame(width: 150)
-                            } else {
-                                ProgressView()
-                                    .controlSize(.small)
-                                    .frame(width: 150)
-                            }
-                            Text(label)
-                                .font(.callout)
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .glassEffect(.regular, in: .capsule)
+        GeometryReader { proxy in
+            ZStack {
+                WorkspaceBackground(sidebar: sidebar)
+                HStack(spacing: 0) {
+                    if sidebar {
+                        GlassSidebar(visible: $sidebar)
+                            .frame(width: min(270, max(214, proxy.size.width * 0.178)))
+                            .padding(.vertical, 8).padding(.leading, 8)
+                            .transition(.move(edge: .leading).combined(with: .opacity))
                     }
-                    if let message = store.taggingMessage {
-                        HStack(spacing: 10) {
-                            if store.isTagging { ProgressView().controlSize(.small) }
-                            Text(message).font(.callout).lineLimit(2).help(message)
-                            if !store.isTagging {
-                                if !store.failedTagIDs.isEmpty {
-                                    Button("重试失败项") { store.requestAgentTagging(ids: store.failedTagIDs) }
-                                        .buttonStyle(.borderless)
-                                }
-                                Button { store.taggingMessage = nil } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("关闭识别结果")
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .glassEffect(.regular, in: .capsule)
-                    }
-                    if store.selectedAssetIDs.count > 1 {
-                        MultiSelectActionBar()
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-                    FloatingSearchBar(query: $bindableStore.searchQuery)
+                    workspace
                 }
-                .padding(.bottom, 20)
-                .padding(.horizontal, 24)
-                .animation(.easeOut(duration: 0.16), value: store.selectedAssetIDs.count > 1)
+                .allowsHitTesting(store.previewAsset == nil)
+                .accessibilityHidden(store.previewAsset != nil)
+                .animation(reduceMotion ? nil : .spring(duration: 0.37, bounce: 0.08), value: sidebar)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: store.selectedAssetIDs.count > 1)
+                if let asset = store.previewAsset {
+                    AssetLightboxOverlay(asset: asset, appearance: $reviewTheme, hero: hero)
+                        .transition(.opacity)
+                        .zIndex(100)
+                }
             }
-            .safeAreaInset(edge: .top, spacing: 0) { UpdateBanner() }
-            .inspector(isPresented: $showInspector) {
-                InspectorView()
-                    .inspectorColumnWidth(min: 270, ideal: 300, max: 360)
-            }
+            .animation(reduceMotion ? nil : .spring(duration: 0.42, bounce: 0.055), value: store.previewAssetID != nil)
         }
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                HStack(spacing: 5) {
-                    Image(systemName: "square.grid.3x3")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Slider(value: $bindableStore.cardWidth, in: 100...460)
-                        .controlSize(.small)
-                        .frame(width: 96)
-                        .accessibilityLabel("缩略图大小")
-                    Image(systemName: "square.grid.2x2")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 6)
-                .help("调整缩略图显示大小")
-            }
-
-            ToolbarItemGroup(placement: .primaryAction) {
-                Menu {
-                    Picker("排序依据", selection: $bindableStore.sortField) {
-                        ForEach(AssetSort.allCases, id: \.self) { field in
-                            Text(field.rawValue).tag(field)
-                        }
-                    }
-                    .pickerStyle(.inline)
-                    Divider()
-                    Picker("排序方向", selection: $bindableStore.sortAscending) {
-                        Text("升序").tag(true)
-                        Text("降序").tag(false)
-                    }
-                    .pickerStyle(.inline)
-                } label: {
-                    Label("排序", systemImage: "arrow.up.arrow.down")
-                }
-                .help("排序 · \(store.sortField.rawValue) · \(store.sortAscending ? "升序" : "降序")")
-
-                Menu {
-                    Picker("最低评分", selection: $bindableStore.minRating) {
-                        Text("全部评分").tag(0)
-                        ForEach(1...5, id: \.self) { star in
-                            Text("至少 \(star) 星").tag(star)
-                        }
-                    }
-                } label: {
-                    Label(
-                        store.minRating > 0 ? "\(store.minRating)★+" : "筛选",
-                        systemImage: store.minRating > 0 ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle"
-                    )
-                }
-
-                Button {
-                    Task { await store.connectAndReload() }
-                } label: {
-                    Label("刷新素材库", systemImage: "arrow.clockwise")
-                }
-                .help("重新读取素材库")
-                .disabled(!store.isConnected && store.remote == nil)
-
-                Button {
-                    if store.settingsTab == .updates { store.settingsTab = .server }
-                    store.showConnectionSheet = true
-                } label: {
-                    Label(
-                        store.isConnected ? "已连接" : "连接设置",
-                        systemImage: store.isConnected ? "bolt.horizontal.circle.fill" : "bolt.horizontal.circle"
-                    )
-                }
-                .help(store.isConnected ? "已连接\(store.connectionName) · 连接设置" : "配置素材库连接")
-
-                Button {
-                    store.importLocalFiles()
-                } label: {
-                    Label("导入素材", systemImage: "plus")
-                }
-
-                if !store.selectedAssetIDs.isEmpty {
-                    Button {
-                        store.requestAgentTagging()
-                    } label: {
-                        Label(store.agentButtonTitle, systemImage: "sparkles")
-                    }
-                    .help(store.agentButtonTitle + " · 自动增删标签、填写描述和匹配已有分类")
-                    .disabled(store.isTagging)
-                }
-
-                Button {
-                    showInspector.toggle()
-                } label: {
-                    Label("检查器", systemImage: "sidebar.right")
-                }
-            }
+            ToolbarItem(placement: .navigation) {
+                Color.clear.frame(width: 1, height: 36).allowsHitTesting(false).accessibilityHidden(true)
+            }.sharedBackgroundVisibility(.hidden)
         }
+        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        .containerBackground(.thinMaterial, for: .window)
+        .ignoresSafeArea()
+        .preferredColorScheme(appearance)
+        .onChange(of: store.selection) { details = false }
+        .onChange(of: store.searchQuery) { details = false }
+        .onChange(of: store.searchFocusRequest) { details = false }
+        .onChange(of: store.previewAssetID) { details = false }
+        .onChange(of: store.selectedAssetIDs.count) { if store.selectedAssetIDs.count != 1 { details = false } }
+        .onChange(of: store.showConnectionSheet) { if store.showConnectionSheet { details = false } }
+        .onChange(of: sidebar) { details = false }
+        .onChange(of: store.libraryRoot) { details = false }
         .sheet(isPresented: $bindableStore.showConnectionSheet) {
             ServerConnectionSheet()
         }
@@ -208,195 +121,25 @@ struct MainSplitView: View {
             Button("删除素材", role: .destructive) { store.deleteAssets(targets) }
             Button("取消", role: .cancel) {}
         } message: { _ in
-            Text(store.isConnected ? "将从「\(store.connectionName)」永久移除原文件及元数据。" : "演示模式下仅从当前列表移除。")
+            Text(store.isConnected ? "库内原件和素材记录将永久删除。外部引用只移除记录，原位置的文件会保留。" : "演示模式下仅从当前列表移除。")
         }
-        .overlay {
-            if let asset = store.previewAsset {
-                AssetLightboxOverlay(asset: asset)
-                    .transition(.opacity)
-                    .zIndex(100)
-            }
-        }
-        .animation(.easeInOut(duration: 0.16), value: store.previewAssetID)
-    }
-}
-
-private struct SidebarView: View {
-    @Environment(AssetStore.self) private var store
-    @Binding var selection: SidebarDestination
-    @State private var dropTargetFolder: String?
-    @State private var deletingFolder: String?
-
-    var body: some View {
-        let counts = store.facets
-        List(selection: $selection) {
-            Section("素材库") {
-                Label("全部灵感", systemImage: "square.grid.2x2")
-                    .symbolRenderingMode(.hierarchical)
-                    .badge(store.assets.count)
-                    .tag(SidebarDestination.all)
-
-                Label("待整理（无标签）", systemImage: "tray")
-                    .symbolRenderingMode(.hierarchical)
-                    .badge(counts.untagged)
-                    .tag(SidebarDestination.untagged)
-
-                Label("视频素材", systemImage: "film")
-                    .symbolRenderingMode(.hierarchical)
-                    .badge(counts.videos)
-                    .tag(SidebarDestination.videos)
-            }
-
-            Section {
-                if store.allFolders.isEmpty {
-                    Button {
-                        store.requestNewFolder()
-                    } label: {
-                        Label("新建文件夹...", systemImage: "folder.badge.plus")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    ForEach(store.allFolders, id: \.self) { folder in
-                        Label(folder, systemImage: "folder")
-                            .badge(counts.folderCounts[folder, default: 0])
-                            .padding(.vertical, 2)
-                            .padding(.horizontal, 4)
-                            .background {
-                                if dropTargetFolder == folder {
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .fill(Color.accentColor.opacity(0.22))
-                                        .overlay {
-                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                                .strokeBorder(Color.accentColor, lineWidth: 1.5)
-                                        }
-                                }
-                            }
-                            .tag(SidebarDestination.folder(folder))
-                            .contextMenu {
-                                Button("重命名文件夹...") {
-                                    store.renamingFolder = folder
-                                }
-                                Divider()
-                                Button("删除文件夹", role: .destructive) {
-                                    deletingFolder = folder
-                                }
-                            }
-                            .onDrop(
-                                of: [.plainText],
-                                isTargeted: Binding(
-                                    get: { dropTargetFolder == folder },
-                                    set: { isTargeted in
-                                        if isTargeted {
-                                            dropTargetFolder = folder
-                                        } else if dropTargetFolder == folder {
-                                            dropTargetFolder = nil
-                                        }
-                                    }
-                                )
-                            ) { providers in
-                                handleAssetDrop(providers, into: folder)
-                            }
-                    }
-                }
-            } header: {
-                HStack(spacing: 4) {
-                    Text("文件夹")
-                    Spacer()
-                    Button {
-                        store.requestNewFolder()
-                    } label: {
-                        Image(systemName: "folder.badge.plus")
-                            .symbolRenderingMode(.hierarchical)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 24, height: 20)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.trailing, 12)
-                    .help("新建文件夹 (⌘⇧N)")
-                    .accessibilityLabel("新建文件夹")
-                }
-            }
-
-            if !store.allTags.isEmpty {
-                Section("标签") {
-                    ForEach(store.allTags, id: \.self) { tag in
-                        Label(tag, systemImage: "tag")
-                            .badge(counts.tagCounts[tag, default: 0])
-                            .tag(SidebarDestination.tag(tag))
-                    }
-                }
-            }
-        }
-        .listStyle(.sidebar)
-        .onDeleteCommand {
-            if case .folder(let name) = selection { deletingFolder = name }
-        }
-        .alert(
-            "删除文件夹「\(deletingFolder ?? "")」？",
-            isPresented: Binding(
-                get: { deletingFolder != nil },
-                set: { if !$0 { deletingFolder = nil } }
-            ),
-            presenting: deletingFolder
-        ) { name in
-            Button("删除分类（保留素材）", role: .destructive) { store.deleteFolder(name) }
-            Button("取消", role: .cancel) {}
-        } message: { _ in
-            Text("仅移除此分类，保留素材原文件、其他分类、标签和备注。")
-        }
-        .onChange(of: store.libraryRoot) { deletingFolder = nil }
-    }
-
-    private func handleAssetDrop(_ providers: [NSItemProvider], into folder: String) -> Bool {
-        let store = self.store
-        var accepted = false
-        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
-            accepted = true
-            provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
-                let raw: String?
-                if let str = item as? String {
-                    raw = str
-                } else if let nsStr = item as? NSString {
-                    raw = nsStr as String
-                } else if let data = item as? Data {
-                    raw = String(data: data, encoding: .utf8)
-                } else {
-                    raw = nil
-                }
-                guard let raw, let ids = Self.parseDraggedAssetIDs(raw), !ids.isEmpty else { return }
-                Task { @MainActor in
-                    store.moveAssets(ids, toFolder: folder)
-                }
-            }
-        }
-        return accepted
-    }
-
-    nonisolated private static func parseDraggedAssetIDs(_ raw: String) -> [String]? {
-        let prefix = "lumina-assets:"
-        guard raw.hasPrefix(prefix) else { return nil }
-        let ids = raw
-            .dropFirst(prefix.count)
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        return ids.isEmpty ? nil : ids
     }
 }
 
 private struct AssetGridCanvasView: View {
     @Environment(AssetStore.self) private var store
+    @Binding var details: Bool
+    let hero: Namespace.ID
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isDropTargeted = false
+    @FocusState private var gridFocused: Bool
     @State private var cardFrames: [String: CGRect] = [:]
     @State private var marqueeStart: CGPoint?
     @State private var marqueeCurrent: CGPoint?
     @State private var marqueeBaseSelection: Set<String> = []
 
     private let spacing: CGFloat = 12
-    private let horizontalPadding: CGFloat = 16
+    private let horizontalPadding: CGFloat = 21
     private let canvasCoordSpace = "masonry-canvas"
 
     private var marqueeRect: CGRect? {
@@ -412,192 +155,261 @@ private struct AssetGridCanvasView: View {
     var body: some View {
         let items = store.filteredAssets
         let selected = store.selectedAssetIDs
-        let groupPayload = selected.count > 1 ? "lumina-assets:" + selected.joined(separator: ",") : ""
+        let groupPayload = selected.count > 1 ? store.dragPrefix + selected.joined(separator: ",") : ""
         Group {
             if items.isEmpty {
-                ContentUnavailableView {
-                    Label("没有匹配的素材", systemImage: "magnifyingglass")
-                } description: {
-                    Text("可以调整筛选条件、清空搜索词，或直接将图片/视频拖入窗口导入。")
-                } actions: {
-                    Button("清空筛选") {
-                        store.searchQuery = ""
-                        store.minRating = 0
-                        store.colorFilterHex = nil
-                        store.selection = .all
+                VStack(spacing: 10) {
+                    Text(store.hasFilters ? "没有匹配的素材" : "暂无素材").font(.headline)
+                    if store.hasFilters {
+                        Button("清空筛选") { store.resetFilters() }
+                    } else if store.selection != .all && store.activeImportFolder == nil {
+                        Button("浏览全部灵感") { store.selection = .all }
+                    } else {
+                        Text(store.activeImportFolder.map { "拖入图片或视频，归入「\($0)」" } ?? "从 Finder 或浏览器拖入图片、视频")
+                            .foregroundStyle(.secondary).lineLimit(2)
+                        Button("导入素材…") { store.importLocalFiles() }
                     }
-                    .buttonStyle(.glass)
                 }
+                .multilineTextAlignment(.center).padding()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 GeometryReader { proxy in
-                    let usableWidth = max(store.cardWidth, proxy.size.width - horizontalPadding * 2)
-                    let columnCount = max(1, Int((usableWidth + spacing) / (store.cardWidth + spacing)))
+                    let usableWidth = max(80, proxy.size.width - horizontalPadding * 2)
+                    let columnCount = max(1, Int(((usableWidth + spacing) / (store.cardWidth + spacing)).rounded()))
                     let columnWidth = max(80, (usableWidth - spacing * CGFloat(columnCount - 1)) / CGFloat(columnCount))
-                    let distributed = distributeMasonry(items: items, columnCount: columnCount, columnWidth: columnWidth)
+                    let distributed = store.distributeMasonry(spacing: spacing, columnCount: columnCount, columnWidth: columnWidth)
 
-                    ScrollView {
-                        ZStack(alignment: .topLeading) {
-                            HStack(alignment: .top, spacing: spacing) {
-                                ForEach(0..<columnCount, id: \.self) { colIndex in
-                                    LazyVStack(spacing: spacing) {
-                                        ForEach(distributed[colIndex]) { entry in
-                                            let grouped = selected.count > 1 && selected.contains(entry.id)
-                                            let dragPayload = grouped ? groupPayload : "lumina-assets:" + entry.id
-                                            AssetCardView(
-                                                asset: entry.asset,
-                                                isSelected: store.isAssetSelected(entry.asset.id),
-                                                showCheckmark: store.selectedAssetIDs.count > 1 && store.isAssetSelected(entry.asset.id),
-                                                aspectRatio: entry.aspectRatio
-                                            )
-                                            .onGeometryChange(for: CGRect.self) { geo in
-                                                geo.frame(in: .named(canvasCoordSpace))
-                                            } action: { newFrame in
-                                                cardFrames[entry.asset.id] = newFrame
-                                            }
-                                            .onTapGesture(count: 2) {
-                                                store.selectAsset(entry.asset.id)
-                                                store.previewAssetID = entry.asset.id
-                                            }
-                                            .onTapGesture {
-                                                let flags = NSEvent.modifierFlags
-                                                store.selectAsset(
-                                                    entry.asset.id,
-                                                    toggle: flags.contains(.command),
-                                                    extendRange: flags.contains(.shift)
+                    ScrollViewReader { reader in
+                        ScrollView {
+                            ZStack(alignment: .topLeading) {
+                                HStack(alignment: .top, spacing: spacing) {
+                                    ForEach(0..<columnCount, id: \.self) { colIndex in
+                                        LazyVStack(spacing: spacing) {
+                                            ForEach(distributed[colIndex]) { entry in
+                                                let grouped = selected.count > 1 && selected.contains(entry.id)
+                                                let dragPayload = grouped ? groupPayload : store.dragPrefix + entry.id
+                                                AssetCardView(
+                                                    asset: entry.asset,
+                                                    isSelected: store.isAssetSelected(entry.asset.id),
+                                                    showCheckmark: store.selectedAssetIDs.count > 1 && store.isAssetSelected(entry.asset.id),
+                                                    aspectRatio: entry.aspectRatio, hero: hero
                                                 )
-                                            }
-                                            .draggable(dragPayload) {
-                                                DragAssetsPreview(
-                                                    count: grouped ? selected.count : 1,
-                                                    filename: entry.asset.filename
-                                                )
-                                            }
-                                            .contextMenu {
-                                                cardContextMenu(for: entry.asset)
+                                                .id(entry.id)
+                                                .accessibilityElement(children: .ignore)
+                                                .accessibilityLabel(entry.asset.filename)
+                                                .accessibilityAddTraits(grouped || store.selectedAssetID == entry.id ? .isSelected : [])
+                                                .accessibilityAction { store.selectAsset(entry.id); details = true }
+                                                .accessibilityAction(named: "进入审片") { store.selectAsset(entry.id); store.previewAssetID = entry.id }
+                                                .anchorPreference(key: CardAnchor.self, value: .bounds) {
+                                                    store.selectedAssetID == entry.id ? $0 : nil
+                                                }
+                                                .onGeometryChange(for: CGRect.self) { geo in
+                                                    geo.frame(in: .named(canvasCoordSpace))
+                                                } action: { newFrame in
+                                                    cardFrames[entry.asset.id] = newFrame
+                                                }
+                                                .gesture(cardClick(entry.id))
+                                                .draggable(dragPayload) {
+                                                    DragAssetsPreview(
+                                                        count: grouped ? selected.count : 1,
+                                                        filename: entry.asset.filename
+                                                    )
+                                                }
+                                                .contextMenu {
+                                                    cardContextMenu(for: entry.asset)
+                                                }
                                             }
                                         }
                                     }
                                 }
-                            }
-                            .padding(.horizontal, horizontalPadding)
-                            .padding(.top, 12)
-                            .padding(.bottom, store.selectedAssetIDs.count > 1 ? 148 : 92)
-                            .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .top)
+                                .padding(.horizontal, horizontalPadding)
+                                .padding(.top, 7)
+                                .padding(.bottom, 22)
+                                .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .top)
 
-                            if let rect = marqueeRect {
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(Color.accentColor.opacity(0.16))
-                                    .overlay {
-                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                            .strokeBorder(Color.accentColor.opacity(0.8), lineWidth: 1)
+                                if let rect = marqueeRect {
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .fill(Color.accentColor.opacity(0.16))
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                .strokeBorder(Color.accentColor.opacity(0.8), lineWidth: 1)
+                                        }
+                                        .frame(width: rect.width, height: rect.height)
+                                        .offset(x: rect.minX, y: rect.minY)
+                                        .allowsHitTesting(false)
+                                }
+                            }
+                            .coordinateSpace(name: canvasCoordSpace)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                gridFocused = true
+                                if !NSEvent.modifierFlags.contains(.command) && !NSEvent.modifierFlags.contains(.shift) {
+                                    details = false
+                                    store.clearSelection()
+                                }
+                            }
+                            // Keep the marquee gesture cooperative with the system
+                            // drag-and-drop recognizer. A regular gesture here can
+                            // consume an external Finder/browser drag before the
+                            // enclosing drop destination gets the drop.
+                            .simultaneousGesture(
+                                DragGesture(minimumDistance: 6, coordinateSpace: .named(canvasCoordSpace))
+                                    .onChanged { value in
+                                        if marqueeStart == nil {
+                                            guard !cardFrames.values.contains(where: { $0.contains(value.startLocation) }) else { return }
+                                            gridFocused = true
+                                            details = false
+                                            marqueeStart = value.startLocation
+                                            let flags = NSEvent.modifierFlags
+                                            marqueeBaseSelection = (flags.contains(.command) || flags.contains(.shift))
+                                                ? store.selectedAssetIDs
+                                                : []
+                                        }
+                                        marqueeCurrent = value.location
+                                        updateMarqueeSelection()
                                     }
-                                    .frame(width: rect.width, height: rect.height)
-                                    .offset(x: rect.minX, y: rect.minY)
-                                    .allowsHitTesting(false)
+                                    .onEnded { _ in
+                                        marqueeStart = nil
+                                        marqueeCurrent = nil
+                                        marqueeBaseSelection = []
+                                    }
+                            )
+                        }
+                        .scrollEdgeEffectStyle(.soft, for: .top)
+                        .focusable().focusEffectDisabled().focused($gridFocused)
+                        .onKeyPress(phases: [.down, .repeat]) { key in
+                            guard store.previewAssetID == nil, key.modifiers.intersection([.command, .option, .control]).isEmpty else { return .ignored }
+                            switch key.key {
+                            case .space, .return:
+                                guard key.phase == .down, let id = store.selectedAssetID else { return .ignored }
+                                store.previewAssetID = id
+                            case .escape:
+                                if details { details = false } else { store.clearSelection() }
+                            case .leftArrow, .rightArrow, .upArrow, .downArrow:
+                                guard let target = neighbor(key.key, in: distributed) else { return .handled }
+                                store.selectAsset(target, extendRange: key.modifiers.contains(.shift))
+                                reader.scrollTo(target)
+                            default: return .ignored
+                            }
+                            return .handled
+                        }
+                        .onChange(of: details) {
+                            if details, let id = store.selectedAssetID { reader.scrollTo(id) }
+                        }
+                        .onChange(of: store.selection) {
+                            if let first = store.visibleOrder.ids.first { reader.scrollTo(first, anchor: .top) }
+                        }
+                        .onChange(of: store.notice?.id, initial: true) {
+                            if let id = store.notice?.assetID, id == store.selectedAssetID, store.previewAssetID == nil {
+                                reader.scrollTo(id)
                             }
                         }
-                        .coordinateSpace(name: canvasCoordSpace)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            if !NSEvent.modifierFlags.contains(.command) && !NSEvent.modifierFlags.contains(.shift) {
-                                store.clearSelection()
+                        .onChange(of: store.previewAssetID) { old, current in
+                            if old != nil, current == nil, let selected = store.selectedAssetID {
+                                gridFocused = true
+                                reader.scrollTo(selected)
                             }
                         }
-                        // Keep the marquee gesture cooperative with the system
-                        // drag-and-drop recognizer. A regular gesture here can
-                        // consume an external Finder/browser drag before the
-                        // enclosing drop destination gets the drop.
-                        .simultaneousGesture(
-                            DragGesture(minimumDistance: 6, coordinateSpace: .named(canvasCoordSpace))
-                                .onChanged { value in
-                                    if marqueeStart == nil {
-                                        marqueeStart = value.startLocation
-                                        let flags = NSEvent.modifierFlags
-                                        marqueeBaseSelection = (flags.contains(.command) || flags.contains(.shift))
-                                            ? store.selectedAssetIDs
-                                            : []
-                                    }
-                                    marqueeCurrent = value.location
-                                    updateMarqueeSelection(visibleIDs: items.map(\.id))
-                                }
-                                .onEnded { _ in
-                                    marqueeStart = nil
-                                    marqueeCurrent = nil
-                                    marqueeBaseSelection = []
-                                }
-                        )
                     }
-                    .scrollEdgeEffectStyle(.soft, for: .top)
                 }
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .overlayPreferenceValue(CardAnchor.self) { anchor in
+            GeometryReader { proxy in
+                if details && store.previewAssetID == nil {
+                    if selected.count > 1 {
+                        SelectionInspector()
+                            .overlay(alignment: .topTrailing) { closeButton }
+                            .frame(width: 318, height: max(1, min(488, proxy.size.height - 24)))
+                            .glassEffect(.regular, in: .rect(cornerRadius: 26))
+                            .shadow(color: .black.opacity(0.2), radius: 22, y: 10)
+                            .padding(12).frame(maxWidth: .infinity, alignment: .trailing)
+                    } else if let anchor, let asset = store.selectedAsset {
+                        FloatingDetails(asset: asset, tile: proxy[anchor], viewport: proxy.size) {
+                            details = false
+                            gridFocused = true
+                        }
+                    }
+                }
+            }
+            .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.09), value: details)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: store.selectedAssetID)
+        }
+        .onExitCommand {
+            guard store.previewAssetID == nil else { return }
+            if details { details = false; gridFocused = true } else { store.clearSelection() }
+        }
         .overlay {
             if isDropTargeted {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [8, 6]))
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
                     .padding(12)
+                    .overlay {
+                        Label(store.activeImportFolder.map { "松开以归入「\($0)」" } ?? "松开以导入素材库",
+                              systemImage: "square.and.arrow.down")
+                            .font(.headline).lineLimit(2).padding(14)
+                            .background(.regularMaterial, in: .rect(cornerRadius: 6)).padding(20)
+                    }
                     .allowsHitTesting(false)
             }
         }
-        .onChange(of: items.map(\.id)) { _, ids in
+        .onChange(of: store.visibleOrder.ids) {
             store.reconcileSelection()
-            let visible = Set(ids)
-            cardFrames = cardFrames.filter { visible.contains($0.key) }
+            let order = store.visibleOrder
+            cardFrames = cardFrames.filter { order[$0.key] != nil }
         }
         // Browsers expose different representations for the same drag. Declare
         // each supported public type so macOS offers the drop destination for
         // URL-only, file, image-data and plain-text drags alike.
         .contentShape(Rectangle())
         .onDrop(
-            of: [
-                UTType.fileURL,
-                UTType.url,
-                UTType.image,
-                UTType.movie,
-                UTType.data,
-                UTType.plainText,
-                UTType.utf8PlainText
-            ],
+            of: MediaDrop.acceptedTypes,
             isTargeted: $isDropTargeted
         ) { providers in
-            handleFileDrop(providers)
+            store.receiveDrops(providers, folder: store.activeImportFolder)
         }
     }
 
-    private struct MasonryEntry: Identifiable {
-        let asset: InspirationAsset
-        let aspectRatio: CGFloat
-        var id: String { asset.id }
-    }
-
-    /// Greedy shortest-column placement using each asset's exact display aspect ratio
-    /// (zero cropping or distortion at any slider size).
-    private func distributeMasonry(
-        items: [InspirationAsset],
-        columnCount: Int,
-        columnWidth: CGFloat
-    ) -> [[MasonryEntry]] {
-        var columns = Array(repeating: [MasonryEntry](), count: columnCount)
-        var heights = Array(repeating: CGFloat(0), count: columnCount)
-
-        for asset in items {
-            let ratio = store.effectiveAspectRatio(for: asset)
-            let cardHeight = max(24, columnWidth / ratio)
-            var shortest = 0
-            for idx in 1..<columnCount where heights[idx] < heights[shortest] {
-                shortest = idx
+    // Resolve modifiers as part of the gesture, before waiting to disambiguate a double click.
+    private func cardClick(_ id: String) -> some Gesture {
+        let toggle = TapGesture().modifiers(.command)
+        let range = TapGesture().modifiers(.shift)
+        let addRange = TapGesture().modifiers([.shift, .command])
+        let multiple = addRange.exclusively(before: toggle.exclusively(before: range))
+        let single = TapGesture(count: 2).exclusively(before: TapGesture())
+        return multiple.exclusively(before: single).onEnded { click in
+            gridFocused = true
+            switch click {
+            case .first(let modifier):
+                details = false
+                switch modifier {
+                case .first: store.selectAsset(id, toggle: true, extendRange: true)
+                case .second(.first): store.selectAsset(id, toggle: true)
+                case .second(.second): store.selectAsset(id, extendRange: true)
+                }
+            case .second(.first):
+                store.selectAsset(id)
+                store.previewAssetID = id
+            case .second(.second):
+                store.selectAsset(id)
+                details = true
             }
-            columns[shortest].append(MasonryEntry(asset: asset, aspectRatio: ratio))
-            heights[shortest] += cardHeight + spacing
         }
-        return columns
+    }
+
+    private var closeButton: some View {
+        GlassIcon(name: "xmark.circle.fill", label: "关闭详情") { details = false }.padding(9)
     }
 
     @ViewBuilder
     private func cardContextMenu(for asset: InspirationAsset) -> some View {
         let targets = store.dragIDs(for: asset.id)
+        let count = targets.count > 1 ? "（\(targets.count) 项）" : ""
+        Button("复制素材" + count, systemImage: "doc.on.doc") { store.copyOriginals(targets) }
+        Button("复制素材链接" + count, systemImage: "link") { store.copyAssetLinks(targets) }
+        Divider()
+        Button(asset.favorite ? "取消收藏" : "收藏") { store.toggleFavorite(asset) }
+        Button("查看详情") { store.selectAsset(asset.id); details = true }
         Button("查看大图") {
             store.selectAsset(asset.id)
             store.previewAssetID = asset.id
@@ -655,238 +467,48 @@ private struct AssetGridCanvasView: View {
         }
     }
 
-    private func updateMarqueeSelection(visibleIDs: [String]) {
-        guard let rect = marqueeRect else { return }
-        var hits = marqueeBaseSelection
-        for id in visibleIDs {
-            if let frame = cardFrames[id], rect.intersects(frame) {
-                hits.insert(id)
+    // In a waterfall layout, adjacent items in sort order can be several
+    // columns apart. Move across to the closest center in the next column.
+    private func neighbor(_ key: KeyEquivalent, in columns: [[AssetStore.MasonryEntry]]) -> String? {
+        guard let id = store.selectedAssetID else { return columns.first?.first?.id }
+        let step = key == .upArrow || key == .leftArrow ? -1 : 1
+        for (index, column) in columns.enumerated() {
+            guard let row = column.firstIndex(where: { $0.id == id }) else { continue }
+            if key == .upArrow || key == .downArrow {
+                return column.indices.contains(row + step) ? column[row + step].id : nil
             }
+            guard columns.indices.contains(index + step) else { return nil }
+            let y = column[row].centerY
+            return columns[index + step].min { abs($0.centerY - y) < abs($1.centerY - y) }?.id
+        }
+        return nil
+    }
+
+    private func updateMarqueeSelection() {
+        guard let rect = marqueeRect else { return }
+        let order = store.visibleOrder
+        var hits = marqueeBaseSelection
+        for (id, frame) in cardFrames where rect.intersects(frame) && order[id] != nil {
+            hits.insert(id)
         }
         store.selectedAssetIDs = hits
-        if let current = store.selectedAssetID, !hits.contains(current) {
-            store.selectedAssetID = visibleIDs.first { hits.contains($0) }
-        } else if store.selectedAssetID == nil {
-            store.selectedAssetID = visibleIDs.first { hits.contains($0) }
+        if store.selectedAssetID.map(hits.contains) != true {
+            store.selectedAssetID = order.first(in: hits)
         }
+        store.lastClickedAssetID = store.selectedAssetID
     }
 
-    private func handleFileDrop(_ providers: [NSItemProvider]) -> Bool {
-        let store = self.store
-        let supportedTypes = [
-            UTType.fileURL.identifier,
-            UTType.url.identifier,
-            UTType.image.identifier,
-            UTType.movie.identifier,
-            UTType.data.identifier,
-            UTType.plainText.identifier,
-            UTType.utf8PlainText.identifier
-        ]
-        let acceptedProviders = providers.filter { provider in
-            supportedTypes.contains { provider.hasItemConformingToTypeIdentifier($0) }
-        }
-        guard !acceptedProviders.isEmpty else { return false }
-
-        for provider in acceptedProviders {
-            Self.loadDropProvider(DropProvider(value: provider), into: store, folder: store.activeImportFolder)
-        }
-        return true
-    }
-
-    /// Read one provider with a deterministic fallback chain. Browser drags
-    /// frequently advertise image bytes and a page URL together. The byte
-    /// representation can be unavailable for a protected or lazy-loaded image,
-    /// so a failed byte read must continue to the URL representation.
-    private struct DropProvider: @unchecked Sendable {
-        let value: NSItemProvider
-    }
-
-    private nonisolated static func loadDropProvider(_ wrapped: DropProvider, into store: AssetStore, folder: String?) {
-        let provider = wrapped.value
-        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                if let url = urlFromDropItem(item) {
-                    submitDropURL(url, to: store, folder: folder)
-                    return
-                }
-                loadDropDataOrURL(wrapped, into: store, folder: folder)
-            }
-            return
-        }
-        loadDropDataOrURL(wrapped, into: store, folder: folder)
-    }
-
-    private nonisolated static func loadDropDataOrURL(_ wrapped: DropProvider, into store: AssetStore, folder: String?) {
-        let provider = wrapped.value
-        let dataTypes = [
-            UTType.png,
-            UTType.jpeg,
-            UTType.heic,
-            UTType.gif,
-            UTType.webP,
-            UTType.image,
-            UTType.movie,
-            UTType.data
-        ].filter { provider.hasItemConformingToTypeIdentifier($0.identifier) }
-
-        loadDropData(wrapped, types: dataTypes, index: 0, into: store, folder: folder)
-    }
-
-    private nonisolated static func loadDropData(
-        _ wrapped: DropProvider,
-        types: [UTType],
-        index: Int,
-        into store: AssetStore,
-        folder: String?
-    ) {
-        guard index < types.count else {
-            loadDropURLOrText(wrapped, into: store, folder: folder)
-            return
-        }
-        let type = types[index]
-        let provider = wrapped.value
-        let suggestedName = provider.suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, _ in
-            guard let data, !data.isEmpty else {
-                loadDropData(wrapped, types: types, index: index + 1, into: store, folder: folder)
-                return
-            }
-            if let suggestedName, !suggestedName.isEmpty, !isGenericDropName(suggestedName) {
-                submitDropData(data, type: type, suggestedName: suggestedName, into: store, folder: folder)
-            } else if wrapped.value.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
-                wrapped.value.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, _ in
-                    let urlName = urlFromDropItem(item)?.lastPathComponent
-                    submitDropData(data, type: type, suggestedName: urlName, into: store, folder: folder)
-                }
-            } else {
-                submitDropData(data, type: type, suggestedName: nil, into: store, folder: folder)
-            }
-        }
-    }
-
-    private nonisolated static func loadDropURLOrText(_ wrapped: DropProvider, into store: AssetStore, folder: String?) {
-        let provider = wrapped.value
-        if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
-            provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, _ in
-                if let url = urlFromDropItem(item) {
-                    submitDropURL(url, to: store, folder: folder)
-                    return
-                }
-                loadDropText(wrapped, into: store, folder: folder)
-            }
-            return
-        }
-        loadDropText(wrapped, into: store, folder: folder)
-    }
-
-    private nonisolated static func loadDropText(_ wrapped: DropProvider, into store: AssetStore, folder: String?) {
-        let provider = wrapped.value
-        let textType = [UTType.utf8PlainText, UTType.plainText].first {
-            provider.hasItemConformingToTypeIdentifier($0.identifier)
-        }
-        guard let textType else { return }
-        provider.loadItem(forTypeIdentifier: textType.identifier, options: nil) { item, _ in
-            guard let raw = stringFromDropItem(item),
-                  let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-                  ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return }
-            submitDropURL(url, to: store, folder: folder)
-        }
-    }
-
-    private nonisolated static func urlFromDropItem(_ item: NSSecureCoding?) -> URL? {
-        if let url = item as? URL { return url }
-        if let nsURL = item as? NSURL { return nsURL as URL }
-        if let data = item as? Data { return URL(dataRepresentation: data, relativeTo: nil) }
-        if let raw = item as? String {
-            if raw.hasPrefix("/") { return URL(fileURLWithPath: raw) }
-            return URL(string: raw)
-        }
-        if let raw = item as? NSString {
-            let value = raw as String
-            if value.hasPrefix("/") { return URL(fileURLWithPath: value) }
-            return URL(string: value)
-        }
-        return nil
-    }
-
-    private nonisolated static func stringFromDropItem(_ item: NSSecureCoding?) -> String? {
-        if let value = item as? String { return value }
-        if let value = item as? NSString { return value as String }
-        if let data = item as? Data { return String(data: data, encoding: .utf8) }
-        return nil
-    }
-
-    private nonisolated static func submitDropURL(_ url: URL, to store: AssetStore, folder: String?) {
-        Task { @MainActor in
-            if url.isFileURL {
-                store.importURLs([url], folder: folder, preserveOriginal: true)
-            } else if ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
-                store.importDroppedURLs([url], folder: folder)
-            }
-        }
-    }
-
-    private nonisolated static func isGenericDropName(_ name: String) -> Bool {
-        let base = URL(fileURLWithPath: name).deletingPathExtension().lastPathComponent.lowercased()
-        return base == "dropped-image" || base == "dropped-video" || base == "image" || base == "video"
-    }
-
-    private nonisolated static func submitDropData(
-        _ data: Data,
-        type: UTType,
-        suggestedName: String?,
-        into store: AssetStore,
-        folder: String?
-    ) {
-        let filename = dropFilename(data: data, type: type, suggestedName: suggestedName)
-        Task { @MainActor in
-            store.importDroppedData(data, filename: filename, folder: folder)
-        }
-    }
-
-    private nonisolated static func dropFilename(data: Data, type: UTType, suggestedName: String?) -> String {
-        let detectedExtension = detectedDropExtension(data)
-        let extensionName = detectedExtension ?? type.preferredFilenameExtension ?? dropExtension(for: type)
-        if let suggestedName {
-            let name = URL(fileURLWithPath: suggestedName).deletingPathExtension().lastPathComponent
-            if !name.isEmpty { return "\(name).\(extensionName)" }
-        }
-        let suffix = String(UUID().uuidString.prefix(8)).lowercased()
-        return "import-\(suffix).\(extensionName)"
-    }
-
-    private nonisolated static func detectedDropExtension(_ data: Data) -> String? {
-        let bytes = [UInt8](data.prefix(16))
-        if bytes.starts(with: [0x89, 0x50, 0x4E, 0x47]) { return "png" }
-        if bytes.starts(with: [0xFF, 0xD8, 0xFF]) { return "jpg" }
-        if bytes.starts(with: [0x47, 0x49, 0x46, 0x38]) { return "gif" }
-        if bytes.count >= 12, bytes[0...3] == [0x52, 0x49, 0x46, 0x46], bytes[8...11] == [0x57, 0x45, 0x42, 0x50] { return "webp" }
-        if bytes.count >= 12, bytes[4...7] == [0x66, 0x74, 0x79, 0x70] {
-            let brand = String(bytes: bytes[8...11], encoding: .ascii)?.lowercased() ?? ""
-            if brand.contains("avif") { return "avif" }
-            if brand.contains("heic") || brand.contains("heix") || brand.contains("mif1") { return "heic" }
-            if brand.contains("qt") { return "mov" }
-            return "mp4"
-        }
-        if bytes.starts(with: [0x1A, 0x45, 0xDF, 0xA3]) { return "webm" }
-        return nil
-    }
-
-    private nonisolated static func dropExtension(for type: UTType) -> String {
-        if type.conforms(to: .jpeg) { return "jpg" }
-        if type.conforms(to: .gif) { return "gif" }
-        if type.conforms(to: .heic) { return "heic" }
-        if type.conforms(to: .webP) { return "webp" }
-        if type.conforms(to: .movie) { return "mov" }
-        return "png"
-    }
 }
 
 private struct AssetCardView: View {
     let asset: InspirationAsset
     let isSelected: Bool
+    @Environment(AssetStore.self) private var store
     let showCheckmark: Bool
     let aspectRatio: CGFloat
+    let hero: Namespace.ID
+    @State private var hover = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Color.clear
@@ -894,44 +516,63 @@ private struct AssetCardView: View {
             .frame(maxWidth: .infinity)
             .overlay {
                 AssetThumbnailView(asset: asset)
+                    .scaleEffect(hover && !reduceMotion ? 1.035 : 1)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(alignment: .bottom) {
+                if hover {
+                    HStack {
+                        Text(asset.filename).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength: 3)
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    }.foregroundStyle(.white)
+                        .padding(.horizontal, 13).padding(.bottom, 11).padding(.top, 30)
+                        .background(LinearGradient(colors: [.clear, .black.opacity(0.62)], startPoint: .top, endPoint: .bottom))
+                        .transition(.opacity)
+                }
+            }
+            .clipShape(.rect(cornerRadius: 19, style: .continuous))
+            .matchedGeometryEffect(id: store.previewAssetID == asset.id ? "hidden-" + asset.id : asset.id, in: hero)
             .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? Color.accentColor : Color.primary.opacity(0.08),
-                        lineWidth: isSelected ? 2.5 : 1
-                    )
-            }
-            .overlay(alignment: .topLeading) {
-                if showCheckmark {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.body)
-                        .symbolRenderingMode(.palette)
-                        .foregroundStyle(.white, Color.accentColor)
-                        .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
-                        .padding(8)
+                RoundedRectangle(cornerRadius: 19).strokeBorder(.primary.opacity(0.075), lineWidth: 0.5)
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 22).inset(by: -3)
+                        .stroke(Color.blue, lineWidth: 2.5)
                 }
             }
             .overlay(alignment: .topTrailing) {
-                if let durationText = asset.formattedDuration {
-                    Text(durationText)
-                        .font(.caption2.monospacedDigit().weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .glassEffect(.regular, in: .capsule)
-                        .padding(8)
+                if asset.favorite {
+                    Image(systemName: "heart.fill").font(.system(size: 16)).foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.36), radius: 4, y: 1).padding(13)
                 }
             }
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .accessibilityLabel(asset.filename)
-            .help(asset.filename)
+            .onHover { hover = $0 }
+            .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: hover)
+            .overlay(alignment: .topLeading) {
+                if showCheckmark {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.body).symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, Color.accentColor)
+                        .padding(6)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !hover, let duration = asset.formattedDuration {
+                    Text(duration).font(.caption.monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5).padding(.vertical, 2)
+                        .background(.black.opacity(0.68), in: .rect(cornerRadius: 3))
+                        .padding(5)
+                }
+            }
+            .contentShape(Rectangle())
+            .help("\(asset.filename) · 单击详情，双击审片")
     }
 }
 
-private struct AssetThumbnailView: View {
+struct AssetThumbnailView: View {
     @Environment(AssetStore.self) private var store
     let asset: InspirationAsset
+    var fill = false
     @State private var image: NSImage?
 
     var body: some View {
@@ -939,554 +580,22 @@ private struct AssetThumbnailView: View {
             if let image {
                 Image(nsImage: image)
                     .resizable()
-                    .scaledToFit()
+                    .aspectRatio(contentMode: fill ? .fill : .fit)
             } else {
-                let gradientColors = asset.colors.isEmpty
-                    ? [Color.secondary.opacity(0.25), Color.secondary.opacity(0.1)]
-                    : asset.colors.map(\.swiftUIColor)
-                LinearGradient(
-                    colors: gradientColors,
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                .overlay(alignment: .center) {
-                    Image(systemName: asset.kind.symbol)
-                        .font(.system(size: 28, weight: .light))
-                        .foregroundStyle(.white.opacity(0.85))
-                }
+                Rectangle()
+                    .fill((asset.colors.first?.swiftUIColor ?? Color.secondary).opacity(0.13))
+                    .overlay {
+                        Image(systemName: asset.kind.symbol)
+                            .font(.title3).foregroundStyle(.secondary)
+                    }
             }
         }
         .task(id: "\(asset.id)-\(store.isConnected)-\(store.libraryRoot ?? "")") {
+            image = nil
             let loaded = await store.loadThumbnail(for: asset)
             guard !Task.isCancelled else { return }
             image = loaded
         }
-    }
-}
-
-private struct FloatingSearchBar: View {
-    @Environment(AssetStore.self) private var store
-    @Binding var query: String
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "sparkle.magnifyingglass")
-                .foregroundStyle(.secondary)
-
-            if let hex = store.colorFilterHex {
-                Button {
-                    store.colorFilterHex = nil
-                } label: {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(ColorSwatch(hex: hex, ratio: 1).swiftUIColor)
-                            .frame(width: 10, height: 10)
-                        Text(hex)
-                            .font(.caption2.monospaced())
-                        Image(systemName: "xmark")
-                            .font(.caption2)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(.quaternary, in: Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-
-            TextField("用自然语言描述画面、风格、配色或标签...", text: $query)
-                .textFieldStyle(.plain)
-                .font(.body)
-
-            if !query.isEmpty {
-                Button {
-                    query = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
-        .frame(maxWidth: 560)
-        .glassEffect(.regular.interactive(), in: .capsule)
-        .shadow(color: .black.opacity(0.12), radius: 16, y: 6)
-    }
-}
-
-private struct InspectorView: View {
-    @Environment(AssetStore.self) private var store
-    @State private var newTagText = ""
-    @State private var draftNotes = ""
-    @State private var paletteCopied = false
-    @State private var copiedResetTask: Task<Void, Never>?
-
-    var body: some View {
-        if let asset = store.selectedAsset {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(asset.filename)
-                            .font(.headline)
-                            .textSelection(.enabled)
-                        Text(metaSubtitle(for: asset))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    // Rating
-                    if store.selectedAssetIDs.count > 1 {
-                        HStack(spacing: 6) {
-                            Image(systemName: "square.stack.3d.up")
-                                .foregroundStyle(Color.accentColor)
-                            Text("已多选 \(store.selectedAssetIDs.count) 项，可拖到左侧文件夹批量移动")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
-
-                    // Folders
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("所属文件夹")
-                                .font(.subheadline.weight(.semibold))
-                            Spacer()
-                            Menu {
-                                ForEach(store.allFolders, id: \.self) { folder in
-                                    Button {
-                                        store.toggleFolder(folder, forAssetID: asset.id)
-                                    } label: {
-                                        if asset.folders.contains(folder) {
-                                            Label(folder, systemImage: "checkmark")
-                                        } else {
-                                            Text(folder)
-                                        }
-                                    }
-                                }
-                                if !store.allFolders.isEmpty {
-                                    Divider()
-                                }
-                                Button {
-                                    store.requestNewFolder(assigningToAssetIDs: [asset.id])
-                                } label: {
-                                    Label("新建文件夹并移入...", systemImage: "folder.badge.plus")
-                                }
-                            } label: {
-                                Label("分类", systemImage: "folder.badge.plus")
-                            }
-                            .buttonStyle(.glass)
-                            .controlSize(.small)
-                            .menuIndicator(.hidden)
-                        }
-
-                        if asset.folders.isEmpty {
-                            Text("未归类，可点击右上角「分类」或拖入左侧文件夹。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            WrappingFlowLayout(spacing: 6) {
-                                ForEach(asset.folders, id: \.self) { folder in
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "folder.fill")
-                                            .font(.system(size: 10))
-                                            .foregroundStyle(.secondary)
-                                        Text(folder)
-                                            .font(.caption)
-                                            .lineLimit(1)
-                                        Button {
-                                            store.removeFolder(folder, fromAssetID: asset.id)
-                                        } label: {
-                                            Image(systemName: "xmark")
-                                                .font(.system(size: 9, weight: .semibold))
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 4)
-                                    .background(.quaternary, in: Capsule())
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-
-                    // Rating
-                    HStack(spacing: 6) {
-                        Text("评分")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        ForEach(1...5, id: \.self) { star in
-                            Button {
-                                store.updateRating(for: asset.id, rating: asset.rating == star ? 0 : star)
-                            } label: {
-                                Image(systemName: star <= asset.rating ? "star.fill" : "star")
-                                    .foregroundStyle(star <= asset.rating ? .orange : .secondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    // Dominant Colors
-                    if !asset.colors.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 6) {
-                                Text("画面主色调")
-                                    .font(.subheadline.weight(.semibold))
-                                Spacer()
-                                Button {
-                                    copyPalette(asset.colors, format: .summary)
-                                } label: {
-                                    Label(
-                                        paletteCopied ? "已复制" : "复制配色",
-                                        systemImage: paletteCopied ? "checkmark" : "doc.on.doc"
-                                    )
-                                }
-                                .buttonStyle(.glass)
-                                .controlSize(.small)
-                                .help("一键复制全部主色调参数（HEX + 占比）")
-
-                                Menu {
-                                    ForEach(PaletteCopyFormat.allCases) { format in
-                                        Button(format.rawValue) {
-                                            copyPalette(asset.colors, format: format)
-                                        }
-                                    }
-                                } label: {
-                                    Image(systemName: "chevron.down")
-                                        .font(.caption2.weight(.semibold))
-                                        .frame(width: 20, height: 20)
-                                }
-                                .menuStyle(.borderlessButton)
-                                .menuIndicator(.hidden)
-                                .frame(width: 22)
-                                .help("选择配色复制格式（HEX / RGB / CSS / JSON / 提示词）")
-                                .accessibilityLabel("选择配色复制格式")
-                            }
-
-                            HStack(spacing: 8) {
-                                ForEach(asset.colors) { swatch in
-                                    VStack(spacing: 4) {
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .fill(swatch.swiftUIColor)
-                                            .frame(height: 26)
-                                            .overlay {
-                                                if store.colorFilterHex == swatch.hex {
-                                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                                        .strokeBorder(Color.accentColor, lineWidth: 2)
-                                                }
-                                            }
-                                            .onTapGesture {
-                                                store.colorFilterHex = (store.colorFilterHex == swatch.hex) ? nil : swatch.hex
-                                            }
-                                            .contextMenu {
-                                                Button("复制 HEX \(swatch.normalizedHex)") {
-                                                    copyText(swatch.normalizedHex, label: swatch.normalizedHex)
-                                                }
-                                                Button("复制 RGB \(swatch.rgbString)") {
-                                                    copyText(swatch.rgbString, label: swatch.rgbString)
-                                                }
-                                                Button("复制 HSL \(swatch.hslString)") {
-                                                    copyText(swatch.hslString, label: swatch.hslString)
-                                                }
-                                                Divider()
-                                                Button("复制整套配色参数") {
-                                                    copyPalette(asset.colors, format: .summary)
-                                                }
-                                            }
-                                        Text(swatch.percentText)
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .help("\(swatch.normalizedHex) · \(swatch.rgbString) · \(swatch.percentText)（点击筛选/右键复制）")
-                                }
-                            }
-                        }
-                    }
-
-                    // Tags
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("标签")
-                                .font(.subheadline.weight(.semibold))
-                            Spacer()
-                            Button(store.isTagging ? "分析中…" : store.agentButtonTitle) {
-                                store.requestAgentTagging()
-                            }
-                            .buttonStyle(.glass)
-                            .controlSize(.small)
-                            .disabled(store.isTagging)
-                        }
-
-                        if asset.tags.isEmpty {
-                            Text("暂无标签，可点击右上角由 Agent 分析生成。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            FlowTagsView(tags: asset.tags) { tagToRemove in
-                                store.removeTag(tagToRemove, from: asset.id)
-                            }
-                        }
-
-                        HStack(spacing: 6) {
-                            TextField("添加标签后回车...", text: $newTagText)
-                                .textFieldStyle(.roundedBorder)
-                                .onSubmit {
-                                    store.addTag(newTagText, to: asset.id)
-                                    newTagText = ""
-                                }
-                            Button("添加") {
-                                store.addTag(newTagText, to: asset.id)
-                                newTagText = ""
-                            }
-                            .controlSize(.small)
-                            .disabled(newTagText.trimmingCharacters(in: .whitespaces).isEmpty)
-                        }
-                    }
-
-                    // AI Caption
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("画面语义描述")
-                            .font(.subheadline.weight(.semibold))
-                        Text(asset.aiCaption.isEmpty ? "尚未生成画面描述" : asset.aiCaption)
-                            .font(.callout)
-                            .foregroundStyle(asset.aiCaption.isEmpty ? .secondary : .primary)
-                            .textSelection(.enabled)
-                    }
-
-                    // Source & clipped page links (for web-collected assets)
-                    if asset.sourceURL != nil || asset.pageURL != nil {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("来源链接")
-                                .font(.subheadline.weight(.semibold))
-
-                            if let source = asset.sourceURL, !source.isEmpty {
-                                sourceLinkRow(title: "素材直链/原帖", urlString: source)
-                            }
-                            if let page = asset.pageURL, !page.isEmpty, page != asset.sourceURL {
-                                sourceLinkRow(title: "采集时页面", urlString: page)
-                            }
-                        }
-                    }
-
-                    // Notes
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("备注")
-                                .font(.subheadline.weight(.semibold))
-                            Spacer()
-                            if draftNotes != asset.notes {
-                                Button("保存备注") {
-                                    store.updateNotes(draftNotes, for: asset.id)
-                                }
-                                .controlSize(.small)
-                            }
-                        }
-                        TextEditor(text: $draftNotes)
-                            .font(.callout)
-                            .frame(minHeight: 72, maxHeight: 140)
-                            .scrollContentBackground(.hidden)
-                            .padding(6)
-                            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
-
-                    // Actions
-                    HStack(spacing: 8) {
-                        if let url = asset.localURL, FileManager.default.fileExists(atPath: url.path) {
-                            Button {
-                                NSWorkspace.shared.activateFileViewerSelecting([url])
-                            } label: {
-                                Label("在 Finder 显示", systemImage: "folder")
-                            }
-                            .controlSize(.small)
-                        }
-                        Button {
-                            store.migrateAsset(asset.id)
-                        } label: {
-                            Label(asset.externalPath?.isEmpty == false ? "迁移到素材库" : "已在素材库", systemImage: "internaldrive")
-                        }
-                        .controlSize(.small)
-                        .disabled(asset.externalPath?.isEmpty != false)
-                        .help(asset.externalPath?.isEmpty == false ? "将原位置的素材移动到当前素材库" : "当前素材已在素材库")
-                        Spacer()
-                        Button(role: .destructive) {
-                            store.pendingDeletion = [asset.id]
-                        } label: {
-                            Label("删除", systemImage: "trash")
-                        }
-                        .controlSize(.small)
-                    }
-
-                    if let banner = store.statusBanner {
-                        Text(banner)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.top, 4)
-                    }
-                }
-                .padding(16)
-            }
-            .onAppear { draftNotes = asset.notes }
-            .onChange(of: asset.id) { _, _ in draftNotes = asset.notes }
-            .onChange(of: asset.notes) { previous, newValue in
-                if draftNotes == previous { draftNotes = newValue }
-            }
-        } else {
-            ContentUnavailableView("选择素材查看详情", systemImage: "photo.on.rectangle.angled")
-        }
-    }
-
-    @ViewBuilder
-    private func sourceLinkRow(title: String, urlString: String) -> some View {
-        let hostLabel = URL(string: urlString)?.host ?? urlString
-        HStack(spacing: 6) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Text(hostLabel)
-                    .font(.caption)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .foregroundStyle(Color.accentColor)
-            }
-            Spacer()
-            if let url = URL(string: urlString), url.scheme == "http" || url.scheme == "https" {
-                Button {
-                    NSWorkspace.shared.open(url)
-                } label: {
-                    Image(systemName: "arrow.up.right.square")
-                }
-                .buttonStyle(.borderless)
-                .help("在浏览器打开：\(urlString)")
-                .accessibilityLabel("在浏览器打开\(title)")
-            }
-            Button {
-                copyText(urlString, label: "\(title)")
-            } label: {
-                Image(systemName: "doc.on.doc")
-            }
-            .buttonStyle(.borderless)
-            .help("复制链接：\(urlString)")
-            .accessibilityLabel("复制\(title)")
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
-        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-    }
-
-    private func copyText(_ value: String, label: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
-        store.statusBanner = "已复制 \(label)"
-    }
-
-    private func copyPalette(_ swatches: [ColorSwatch], format: PaletteCopyFormat) {
-        let text = format.format(swatches)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        store.statusBanner = "已复制配色（\(format.rawValue)）"
-        paletteCopied = true
-        copiedResetTask?.cancel()
-        copiedResetTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1.6))
-            if !Task.isCancelled {
-                paletteCopied = false
-            }
-        }
-    }
-
-    private func metaSubtitle(for asset: InspirationAsset) -> String {
-        var parts = [asset.kind.label]
-        if asset.width > 0 && asset.height > 0 {
-            parts.append("\(asset.width)×\(asset.height)")
-        }
-        if let duration = asset.formattedDuration {
-            parts.append(duration)
-        }
-        if !asset.primaryFolder.isEmpty {
-            parts.append(asset.primaryFolder)
-        }
-        return parts.joined(separator: " · ")
-    }
-}
-
-private struct WrappingFlowLayout: Layout {
-    var spacing: CGFloat = 6
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        var rowHeight: CGFloat = 0
-        var usedWidth: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > 0 && x + size.width > maxWidth {
-                x = 0
-                y += rowHeight + spacing
-                rowHeight = 0
-            }
-            x += size.width + spacing
-            usedWidth = max(usedWidth, x - spacing)
-            rowHeight = max(rowHeight, size.height)
-        }
-        return CGSize(width: usedWidth, height: y + rowHeight)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var x = bounds.minX
-        var y = bounds.minY
-        var rowHeight: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > bounds.minX && x + size.width > bounds.maxX {
-                x = bounds.minX
-                y += rowHeight + spacing
-                rowHeight = 0
-            }
-            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
-            x += size.width + spacing
-            rowHeight = max(rowHeight, size.height)
-        }
-    }
-}
-
-private struct FlowTagsView: View {
-    let tags: [String]
-    var onRemove: ((String) -> Void)?
-
-    var body: some View {
-        WrappingFlowLayout(spacing: 6) {
-            ForEach(tags, id: \.self) { tag in
-                HStack(spacing: 4) {
-                    Text("#\(tag)")
-                        .font(.caption)
-                        .lineLimit(1)
-                    if let onRemove {
-                        Button {
-                            onRemove(tag)
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(.quaternary, in: Capsule())
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -1515,12 +624,14 @@ private struct ServerConnectionSheet: View {
 
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("Lumina 设置")
+                Text("设置")
                     .font(.title3.weight(.semibold))
                 Spacer()
-                Text(store.connectionStatus).lineLimit(1)
-                    .font(.caption)
-                    .foregroundStyle(store.isConnected ? .green : .secondary)
+                if store.settingsTab != .server {
+                    Text(store.connectionStatus).lineLimit(1)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Picker("", selection: $bindableStore.settingsTab) {
@@ -1533,6 +644,8 @@ private struct ServerConnectionSheet: View {
 
             if store.settingsTab == .server {
                 LibrarySettingsView(busy: $changingConnection)
+            } else if store.settingsTab == .collector {
+                CollectorSettingsView()
             } else if store.settingsTab == .updates {
                 SoftwareUpdateView()
             } else {
@@ -1553,7 +666,7 @@ private struct ServerConnectionSheet: View {
 
     private var agentSettingsContent: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("模型会收到预览图、本图标签和库内常用标签。手动建议还会附上可选分类名称。")
+            Text("图片发送预览图，视频发送完整原件（含音轨）。模型还会收到已有标签和库内常用标签。请选择支持视频输入的模型和接口。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -1646,7 +759,7 @@ private struct ServerConnectionSheet: View {
                 Button(isSavingAgent ? "保存中..." : "保存 Agent 配置") {
                     Task { await saveAgent() }
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
                 .disabled(
                     isSavingAgent || isFetchingModels
                         || agentEndpoint.trimmingCharacters(in: .whitespaces).isEmpty
@@ -1727,494 +840,34 @@ private struct ServerConnectionSheet: View {
 
 }
 
-private struct AssetLightboxOverlay: View {
-    @Environment(AssetStore.self) private var store
-    let asset: InspirationAsset
-
-    @State private var fullImage: NSImage?
-    @State private var player: AVPlayer?
-    @State private var isLoading = true
-    @State private var zoomScale: CGFloat = 1.0
-    @State private var magnifyBaseScale: CGFloat?
-    @State private var panOffset: CGSize = .zero
-    @State private var dragBaseOffset: CGSize = .zero
-
-    private let minZoom: CGFloat = 0.5
-    private let maxZoom: CGFloat = 8.0
-
-    private var playlist: [InspirationAsset] {
-        let filtered = store.filteredAssets
-        return filtered.contains(where: { $0.id == asset.id }) ? filtered : store.assets
-    }
-
-    private var currentIndex: Int? {
-        playlist.firstIndex(where: { $0.id == asset.id })
-    }
-
-    private var canGoPrevious: Bool {
-        guard let idx = currentIndex else { return false }
-        return idx > 0
-    }
-
-    private var canGoNext: Bool {
-        guard let idx = currentIndex else { return false }
-        return idx + 1 < playlist.count
-    }
-
-    var body: some View {
-        ZStack {
-            // Opaque backdrop prevents macOS NavigationSplitView sidebar/inspector bleed-through.
-            Color(red: 0.05, green: 0.05, blue: 0.06)
-                .ignoresSafeArea()
-                .onTapGesture {
-                    close()
-                }
-
-            // Zoomable image surface kept between top and bottom chrome so labels always stay readable.
-            VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(asset.filename)
-                            .font(.headline)
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                        Text(subtitleText)
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.72))
-                    }
-
-                    Spacer()
-
-                    if let source = asset.sourceURL ?? asset.pageURL,
-                       let url = URL(string: source),
-                       url.scheme == "http" || url.scheme == "https" {
-                        Button {
-                            NSWorkspace.shared.open(url)
-                        } label: {
-                            Label("来源网页", systemImage: "safari")
-                        }
-                        .buttonStyle(.glass)
-                        .controlSize(.small)
-                        .help(source)
-                    }
-
-                    if asset.kind == .video, let url = asset.localURL, FileManager.default.fileExists(atPath: url.path) {
-                        Button {
-                            NSWorkspace.shared.open(url)
-                        } label: {
-                            Label("用默认播放器打开", systemImage: "play.fill")
-                        }
-                        .buttonStyle(.glass)
-                        .controlSize(.small)
-                    }
-
-                    Button {
-                        close()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.body.weight(.semibold))
-                            .frame(width: 28, height: 28)
-                    }
-                    .buttonStyle(.glass)
-                    .help("关闭预览 (Esc)")
-                    .accessibilityLabel("关闭预览")
-                }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
-
-                GeometryReader { proxy in
-                    ZStack {
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .onTapGesture { close() }
-
-                        if asset.kind == .video {
-                            if let player {
-                                LuminaAVPlayerView(player: player)
-                                    .frame(
-                                        maxWidth: max(1, proxy.size.width - 48),
-                                        maxHeight: max(1, proxy.size.height - 24)
-                                    )
-                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                    .onAppear { player.play() }
-                                    .onDisappear { player.pause() }
-                            } else if isLoading {
-                                ProgressView()
-                                    .controlSize(.large)
-                                    .tint(.white)
-                            } else {
-                                ContentUnavailableView("无法播放视频", systemImage: asset.kind.symbol)
-                                    .foregroundStyle(.white.opacity(0.85))
-                            }
-                        } else if let fullImage {
-                            Image(nsImage: fullImage)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(
-                                    maxWidth: max(1, proxy.size.width - 48),
-                                    maxHeight: max(1, proxy.size.height - 24)
-                                )
-                                .scaleEffect(zoomScale)
-                                .offset(panOffset)
-                                .shadow(color: .black.opacity(0.45), radius: 28, y: 10)
-                                .gesture(
-                                    DragGesture()
-                                        .onChanged { value in
-                                            guard zoomScale > 1.0 else { return }
-                                            panOffset = CGSize(
-                                                width: dragBaseOffset.width + value.translation.width,
-                                                height: dragBaseOffset.height + value.translation.height
-                                            )
-                                        }
-                                        .onEnded { _ in
-                                            dragBaseOffset = panOffset
-                                        }
-                                )
-                                .simultaneousGesture(
-                                    MagnifyGesture()
-                                        .onChanged { value in
-                                            let base = magnifyBaseScale ?? zoomScale
-                                            if magnifyBaseScale == nil { magnifyBaseScale = base }
-                                            applyZoom(base * value.magnification)
-                                        }
-                                        .onEnded { _ in
-                                            magnifyBaseScale = nil
-                                        }
-                                )
-                                .onTapGesture(count: 2) {
-                                    withAnimation(.spring(duration: 0.24)) {
-                                        if zoomScale > 1.05 {
-                                            resetZoom()
-                                        } else {
-                                            applyZoom(2.0)
-                                        }
-                                    }
-                                }
-                        } else if isLoading {
-                            ProgressView()
-                                .controlSize(.large)
-                                .tint(.white)
-                        } else {
-                            ContentUnavailableView("无法加载图片预览", systemImage: asset.kind.symbol)
-                                .foregroundStyle(.white.opacity(0.85))
-                        }
-                    }
-                    .frame(width: proxy.size.width, height: proxy.size.height)
-                }
-                .clipped()
-
-                // Bottom Liquid Glass zoom & navigation capsule.
-                HStack(spacing: 10) {
-                    Button {
-                        navigate(offset: -1)
-                    } label: {
-                        Image(systemName: "chevron.left")
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(!canGoPrevious)
-                    .accessibilityLabel("上一张")
-
-                    Divider().frame(height: 16)
-
-                    Button {
-                        withAnimation(.easeOut(duration: 0.14)) {
-                            applyZoom(zoomScale / 1.25)
-                        }
-                    } label: {
-                        Image(systemName: "minus.magnifyingglass")
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("缩小")
-
-                    Slider(
-                        value: Binding(
-                            get: { Double(zoomScale) },
-                            set: { applyZoom(CGFloat($0)) }
-                        ),
-                        in: Double(minZoom)...Double(maxZoom)
-                    )
-                    .controlSize(.small)
-                    .frame(width: 110)
-                    .accessibilityLabel("缩放比例")
-
-                    Text("\(Int((zoomScale * 100).rounded()))%")
-                        .font(.caption.monospacedDigit().weight(.medium))
-                        .frame(width: 44, alignment: .trailing)
-
-                    Button {
-                        withAnimation(.easeOut(duration: 0.14)) {
-                            applyZoom(zoomScale * 1.25)
-                        }
-                    } label: {
-                        Image(systemName: "plus.magnifyingglass")
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("放大")
-
-                    Button("适应") {
-                        withAnimation(.spring(duration: 0.22)) {
-                            resetZoom()
-                        }
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption.weight(.medium))
-                    .disabled(abs(zoomScale - 1.0) < 0.01 && panOffset == .zero)
-
-                    Divider().frame(height: 16)
-
-                    Button {
-                        navigate(offset: 1)
-                    } label: {
-                        Image(systemName: "chevron.right")
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(!canGoNext)
-                    .accessibilityLabel("下一张")
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 9)
-                .glassEffect(.regular.interactive(), in: .capsule)
-                .padding(.top, 10)
-
-                Text(asset.kind == .video
-                    ? "播放控制 · ←/→ 切换 · Esc 关闭"
-                    : "滚轮缩放 · 拖动平移 · 双击切换 2× · ←/→ 切换 · Esc 关闭")
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.55))
-                    .padding(.top, 8)
-                    .padding(.bottom, 12)
-            }
-        }
-        .background {
-            LightboxEventMonitor(
-                onScrollWheel: { deltaY, isPrecise in
-                    let clampedDelta = isPrecise ? max(-30, min(30, deltaY)) : max(-5, min(5, deltaY))
-                    let sensitivity: CGFloat = isPrecise ? 0.008 : 0.05
-                    let factor = exp(clampedDelta * sensitivity)
-                    applyZoom(zoomScale * factor)
-                },
-                onKeyDown: { keyCode, characters in
-                    switch keyCode {
-                    case 53: // Escape
-                        close()
-                        return true
-                    case 123: // Left arrow
-                        navigate(offset: -1)
-                        return true
-                    case 124: // Right arrow
-                        navigate(offset: 1)
-                        return true
-                    default:
-                        switch characters {
-                        case "+", "=":
-                            withAnimation(.easeOut(duration: 0.14)) { applyZoom(zoomScale * 1.25) }
-                            return true
-                        case "-", "_":
-                            withAnimation(.easeOut(duration: 0.14)) { applyZoom(zoomScale / 1.25) }
-                            return true
-                        case "0":
-                            withAnimation(.spring(duration: 0.22)) { resetZoom() }
-                            return true
-                        default:
-                            return false
-                        }
-                    }
-                }
-            )
-        }
-        .task(id: asset.id) {
-            isLoading = true
-            fullImage = nil
-            player?.pause()
-            player = nil
-            resetZoom()
-            if asset.kind == .video {
-                let videoURL = await store.loadVideoURL(for: asset)
-                guard !Task.isCancelled else { return }
-                if let videoURL {
-                    let newPlayer = AVPlayer(url: videoURL)
-                    player = newPlayer
-                    newPlayer.play()
-                }
-                isLoading = false
-            } else {
-                let loaded = await store.loadFullImage(for: asset)
-                guard !Task.isCancelled else { return }
-                fullImage = loaded
-                isLoading = false
-            }
-        }
-        .onDisappear {
-            player?.pause()
-            player = nil
-        }
-    }
-
-    private var subtitleText: String {
-        var parts: [String] = []
-        if asset.width > 0 && asset.height > 0 {
-            parts.append("\(asset.width)×\(asset.height)")
-        }
-        if let duration = asset.formattedDuration {
-            parts.append(duration)
-        }
-        if let idx = currentIndex {
-            parts.append("\(idx + 1) / \(playlist.count)")
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    private func applyZoom(_ newScale: CGFloat) {
-        let clamped = min(maxZoom, max(minZoom, newScale))
-        zoomScale = clamped
-        if clamped <= 1.0 {
-            panOffset = .zero
-            dragBaseOffset = .zero
-        }
-    }
-
-    private func resetZoom() {
-        zoomScale = 1.0
-        panOffset = .zero
-        dragBaseOffset = .zero
-    }
-
-    private func navigate(offset: Int) {
-        guard let idx = currentIndex else { return }
-        let next = idx + offset
-        guard playlist.indices.contains(next) else { return }
-        let target = playlist[next]
-        store.selectAsset(target.id)
-        store.previewAssetID = target.id
-    }
-
-    private func close() {
-        store.previewAssetID = nil
-    }
-}
-
-private struct LuminaAVPlayerView: NSViewRepresentable {
-    let player: AVPlayer
-
-    func makeNSView(context: Context) -> AVPlayerView {
-        let view = AVPlayerView()
-        view.controlsStyle = .floating
-        view.videoGravity = .resizeAspect
-        view.player = player
-        return view
-    }
-
-    func updateNSView(_ view: AVPlayerView, context: Context) {
-        if view.player !== player {
-            view.player = player
-        }
-    }
-
-    static func dismantleNSView(_ view: AVPlayerView, coordinator: ()) {
-        view.player?.pause()
-        view.player = nil
-    }
-}
-
-/// Captures scroll-wheel zooming and lightbox keyboard shortcuts inside the current window
-/// without stealing hit-testing from the SwiftUI gestures underneath.
-private struct LightboxEventMonitor: NSViewRepresentable {
-    var onScrollWheel: (CGFloat, Bool) -> Void
-    var onKeyDown: (UInt16, String?) -> Bool
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onScrollWheel: onScrollWheel, onKeyDown: onKeyDown)
-    }
-
-    func makeNSView(context: Context) -> PassthroughView {
-        let view = PassthroughView()
-        context.coordinator.attach(to: view)
-        return view
-    }
-
-    func updateNSView(_ nsView: PassthroughView, context: Context) {
-        context.coordinator.onScrollWheel = onScrollWheel
-        context.coordinator.onKeyDown = onKeyDown
-        context.coordinator.attach(to: nsView)
-    }
-
-    static func dismantleNSView(_ nsView: PassthroughView, coordinator: Coordinator) {
-        coordinator.detach()
-    }
-
-    final class PassthroughView: NSView {
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    }
-
-    @MainActor
-    final class Coordinator {
-        var onScrollWheel: (CGFloat, Bool) -> Void
-        var onKeyDown: (UInt16, String?) -> Bool
-        private weak var hostView: NSView?
-        private var monitor: Any?
-
-        init(
-            onScrollWheel: @escaping (CGFloat, Bool) -> Void,
-            onKeyDown: @escaping (UInt16, String?) -> Bool
-        ) {
-            self.onScrollWheel = onScrollWheel
-            self.onKeyDown = onKeyDown
-        }
-
-        func attach(to view: NSView) {
-            hostView = view
-            guard monitor == nil else { return }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .keyDown]) { [weak self] event in
-                guard let self, let window = self.hostView?.window, event.window === window else {
-                    return event
-                }
-                if event.type == .scrollWheel {
-                    let delta = event.scrollingDeltaY
-                    if abs(delta) > 0.001 {
-                        self.onScrollWheel(delta, event.hasPreciseScrollingDeltas)
-                    }
-                    return nil
-                }
-                if event.type == .keyDown {
-                    let mods = event.modifierFlags.intersection([.command, .control, .option])
-                    if mods.isEmpty && self.onKeyDown(event.keyCode, event.charactersIgnoringModifiers) {
-                        return nil
-                    }
-                }
-                return event
-            }
-        }
-
-        func detach() {
-            if let monitor {
-                NSEvent.removeMonitor(monitor)
-                self.monitor = nil
-            }
-        }
-    }
-}
-
 private struct MultiSelectActionBar: View {
     @Environment(AssetStore.self) private var store
 
     var body: some View {
         let ids = Array(store.selectedAssetIDs)
+        ViewThatFits(in: .horizontal) {
+            actions(ids).fixedSize()
+            actions(ids).labelStyle(.iconOnly).fixedSize()
+        }
+        .frame(minHeight: 44)
+        .padding(.horizontal, 10)
+        .glassEffect(.regular, in: .capsule)
+    }
+
+    private func actions(_ ids: [String]) -> some View {
         HStack(spacing: 12) {
-            Label("已选 \(ids.count) 项", systemImage: "checkmark.circle.fill")
-                .font(.callout.weight(.medium))
-                .foregroundStyle(Color.accentColor)
+            Text("已选 \(ids.count) 项").font(.callout.monospacedDigit())
 
             Divider().frame(height: 16)
 
             Button {
                 store.requestAgentTagging(ids: ids)
             } label: {
-                Label("Agent 建议", systemImage: "sparkles").font(.callout)
+                Label("Agent 建议", systemImage: "tag").font(.callout)
             }
             .buttonStyle(.borderless)
             .disabled(store.isTagging)
-            .help("为选中的 \(ids.count) 项分别识别并直接写入")
+            .help("为选中的 \(ids.count) 项增删标签、补充空白描述，保留现有分类")
 
             Button {
                 store.migrateAssets(ids)
@@ -2222,6 +875,7 @@ private struct MultiSelectActionBar: View {
                 Label("迁移到素材库", systemImage: "internaldrive").font(.callout)
             }
             .buttonStyle(.borderless)
+            .disabled(store.isMigrating)
             .help("将选中素材中的外部文件迁移到当前素材库")
 
             Menu {
@@ -2246,6 +900,7 @@ private struct MultiSelectActionBar: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
+            .help("移动所选素材到文件夹")
 
             Button(role: .destructive) {
                 store.pendingDeletion = ids
@@ -2254,6 +909,7 @@ private struct MultiSelectActionBar: View {
                     .font(.callout)
             }
             .buttonStyle(.borderless)
+            .help("删除所选素材")
 
             Button("取消") {
                 store.clearSelection()
@@ -2262,10 +918,6 @@ private struct MultiSelectActionBar: View {
             .font(.callout)
             .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .glassEffect(.regular.interactive(), in: .capsule)
-        .shadow(color: .black.opacity(0.14), radius: 14, y: 4)
     }
 }
 
@@ -2283,9 +935,9 @@ private struct DragAssetsPreview: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .background(.regularMaterial, in: Capsule())
+        .background(.regularMaterial, in: .rect(cornerRadius: 6))
         .overlay {
-            Capsule().strokeBorder(Color.accentColor.opacity(0.6), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 6).strokeBorder(.primary.opacity(0.18), lineWidth: 1)
         }
     }
 }
@@ -2333,7 +985,7 @@ private struct FolderNameSheet: View {
                     onConfirm(trimmed)
                     dismiss()
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
                 .disabled(invalid)
             }
         }

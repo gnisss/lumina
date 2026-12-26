@@ -138,16 +138,20 @@ final class ServerManager {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    /// Probes whether any server is already answering on `127.0.0.1:<port>`.
-    /// HTTP 200 or 401 both confirm `lumina-server` (or another HTTP service) is bound.
+    /// Check the local Lumina endpoint without disclosing its token.
     func probePort(_ port: Int) async -> Bool {
         guard let url = URL(string: "http://127.0.0.1:\(port)/api/v1/health") else { return false }
         var req = URLRequest(url: url, timeoutInterval: 1.5)
         req.httpMethod = "GET"
         do {
-            let (_, response) = try await URLSession.shared.data(for: req)
-            if let http = response as? HTTPURLResponse {
-                return http.statusCode == 200 || http.statusCode == 401
+            let (body, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse, http.url == url else { return false }
+            if http.statusCode == 401 {
+                return String(decoding: body, as: UTF8.self).contains("Invalid or missing Bearer token")
+            }
+            if http.statusCode == 200 {
+                let info = try JSONDecoder().decode(LuminaClient.ServerHealth.self, from: body)
+                return info.ok && info.service == "lumina-server"
             }
             return false
         } catch {
@@ -475,5 +479,52 @@ final class ServerManager {
             }
         }
         return nil
+    }
+}
+
+extension ServerManager {
+    nonisolated static func sameDirectory(_ lhs: String, _ rhs: String) -> Bool {
+        if lhs == rhs { return true }
+        let left = URL(fileURLWithPath: lhs, isDirectory: true)
+        let right = URL(fileURLWithPath: rhs, isDirectory: true)
+        return left.standardizedFileURL.path == right.standardizedFileURL.path ||
+            left.resolvingSymlinksInPath().path == right.resolvingSymlinksInPath().path
+    }
+
+    // Ask the kernel for a loopback port. A nil result means the requested port
+    // cannot be bound. Do not send a credential while identifying the listener.
+    nonisolated static func availablePort(_ requested: Int) -> Int? {
+        guard let port = UInt16(exactly: requested) else { return nil }
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        // Match the HTTP listener when a just-closed socket is still in TIME_WAIT.
+        // A live listener on this port must continue to block the probe.
+        var reuse: Int32 = 1
+        guard setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout.size(ofValue: reuse))) == 0 else { return nil }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let ok = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, length) == 0 && getsockname(fd, $0, &length) == 0
+            }
+        }
+        return ok ? Int(UInt16(bigEndian: address.sin_port)) : nil
+    }
+
+    func selectedPort(preferred: Int, automatic: Bool) async throws -> Int {
+        guard (1...65535).contains(preferred) else { throw ConnectionFailure("请使用 1 到 65535 之间的端口。") }
+        for attempt in 0..<3 {
+            if let port = Self.availablePort(preferred) { return port }
+            if await probePort(preferred) { return preferred }
+            // A retiring listener may close between bind and the health request.
+            if attempt < 2 { try await Task.sleep(for: .milliseconds(150)) }
+        }
+        if automatic, let spare = Self.availablePort(0) { return spare }
+        throw ConnectionFailure("端口已被其他程序占用，请选择自动分配或换一个端口。")
     }
 }

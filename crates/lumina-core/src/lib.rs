@@ -13,13 +13,34 @@ use ulid::Ulid;
 
 use crate::index::LibraryIndex;
 use crate::models::{AssetMetadata, AssetPatch, ChangeProposal, SearchFilter, UndoRecord};
-use crate::storage::{
-    LibrarySourceSignature, LibraryStorage, SourceChange, atomic_write, sha256_file,
-};
+use crate::storage::{LibrarySourceSignature, LibraryStorage, SourceChange, sha256_file};
 use crate::vector::VectorIndex;
 
 /// Upper bound of in-memory undo history (oldest entries are dropped first).
 const MAX_UNDO_DEPTH: usize = 100;
+
+/// Hash the completed upload without blocking the library's HTTP mutex.
+pub struct VerifiedMigration {
+    path: PathBuf,
+    size: u64,
+    hash: String,
+    modified: std::time::SystemTime,
+}
+
+impl VerifiedMigration {
+    pub fn read(path: &std::path::Path) -> Result<Self> {
+        let metadata = path.symlink_metadata()?;
+        if !metadata.is_file() || path.extension() != Some("migration".as_ref()) {
+            bail!("无效的迁移暂存文件");
+        }
+        Ok(Self {
+            path: path.into(),
+            size: metadata.len(),
+            hash: sha256_file(path)?,
+            modified: metadata.modified()?,
+        })
+    }
+}
 
 pub struct LuminaLibrary {
     pub storage: LibraryStorage,
@@ -28,9 +49,7 @@ pub struct LuminaLibrary {
     undo_stack: Vec<UndoFrame>,
     source_signature: LibrarySourceSignature,
     change_cursor: u64,
-    /// Exact byte-hash lookup used by imports to avoid scanning every metadata file.
-    duplicate_hashes: std::sync::RwLock<HashMap<String, AssetMetadata>>,
-    duplicate_visuals: std::sync::RwLock<Vec<AssetMetadata>>,
+    generation: Ulid,
 }
 
 struct UndoFrame {
@@ -67,10 +86,8 @@ impl LuminaLibrary {
             undo_stack: Vec::new(),
             source_signature,
             change_cursor,
-            duplicate_hashes: std::sync::RwLock::new(HashMap::new()),
-            duplicate_visuals: std::sync::RwLock::new(Vec::new()),
+            generation: Ulid::new(),
         };
-        library.rebuild_duplicate_hashes(&items);
         Ok(library)
     }
 
@@ -79,9 +96,9 @@ impl LuminaLibrary {
         let _writer = self.storage.lock_writes()?;
         let items = self.storage.scan_all_metadata()?;
         self.index.rebuild(&items)?;
-        self.rebuild_duplicate_hashes(&items);
         self.source_signature = self.storage.source_signature()?;
         self.change_cursor = self.storage.changes_len()?;
+        self.generation = Ulid::new();
         Ok(items.len())
     }
 
@@ -95,6 +112,13 @@ impl LuminaLibrary {
             return Ok(false);
         }
         let _writer = self.storage.lock_writes()?;
+        self.refresh_locked(false)
+    }
+
+    // Import preparation itself creates an unpublished directory. While publishing,
+    // only replay committed records, never rescan the entire share for this directory.
+    fn refresh_locked(&mut self, publishing: bool) -> Result<bool> {
+        let before = self.storage.source_signature()?;
         let asset_source_changed = before.assets_modified_ns
             != self.source_signature.assets_modified_ns
             || before.assets_size != self.source_signature.assets_size;
@@ -103,29 +127,67 @@ impl LuminaLibrary {
             || before.changes_size != self.source_signature.changes_size;
         let (next_cursor, changes, complete) =
             self.storage.read_changes_from(self.change_cursor)?;
-        if log_source_changed && !complete {
-            return Ok(false);
-        }
-        if !changes.is_empty() {
+        let reset = !complete
+            || next_cursor < self.change_cursor
+            || (log_source_changed && changes.is_empty());
+        if !reset && !changes.is_empty() {
             self.apply_source_changes(&changes)?;
             self.change_cursor = next_cursor;
-            self.source_signature = self.storage.source_signature()?;
+            self.source_signature = before;
             return Ok(true);
         }
-        if !asset_source_changed {
-            self.source_signature = before;
+        if !reset && (publishing || !asset_source_changed) {
+            if !publishing {
+                self.source_signature = before;
+            }
             return Ok(false);
         }
         let items = self.storage.scan_all_metadata()?;
         let after = self.storage.source_signature()?;
-        if before != after {
-            return Ok(false);
+        if before.changes_size != after.changes_size
+            || before.changes_modified_ns != after.changes_modified_ns
+        {
+            bail!("共享库正在变化，请重试");
         }
         self.index.refresh(&items)?;
-        self.rebuild_duplicate_hashes(&items);
         self.source_signature = after;
         self.change_cursor = self.storage.changes_len()?;
+        self.generation = Ulid::new();
         Ok(true)
+    }
+
+    pub fn revision(&self) -> String {
+        format!("{}-{}", self.generation, self.change_cursor)
+    }
+
+    pub fn indexed_signature(&self) -> LibrarySourceSignature {
+        self.source_signature
+    }
+
+    /// Never merge a delta from another server process, a rebuilt index, or a
+    /// truncated journal. Fall back to the paginated snapshot in these cases.
+    pub fn changed_ids(&self, since: &str) -> Result<Option<HashSet<String>>> {
+        let Some((epoch, cursor)) = since.split_once('-') else {
+            return Ok(None);
+        };
+        let Ok(cursor) = cursor.parse::<u64>() else {
+            return Ok(None);
+        };
+        if epoch != self.generation.to_string()
+            || cursor > self.change_cursor
+            || self.change_cursor - cursor > 28 * 500
+        {
+            return Ok(None);
+        }
+        if cursor == self.change_cursor {
+            return Ok(Some(HashSet::new()));
+        }
+        let _writer = self.storage.lock_writes()?;
+        let (end, changes, complete) = self.storage.read_changes_from(cursor)?;
+        if !complete || end != self.change_cursor || (end - cursor) != 28 * changes.len() as u64 {
+            return Ok(None);
+        }
+        Ok(Some(changes.into_iter().map(|c| c.id).collect()))
     }
 
     fn apply_source_changes(&mut self, changes: &[SourceChange]) -> Result<()> {
@@ -134,19 +196,15 @@ impl LuminaLibrary {
             latest.insert(change.id.as_str(), change.operation);
         }
         let mut updates = Vec::new();
-        for (id, operation) in latest {
-            match operation {
-                'u' => {
-                    let meta = self.storage.read_metadata(id)?;
-                    self.update_duplicate_hash(&meta);
-                    updates.push(meta);
-                }
-                'd' => {
-                    self.index.remove(id)?;
-                    self.vectors.remove(id);
-                    self.remove_duplicate_hash(id);
-                }
-                _ => continue,
+        for id in latest.keys() {
+            // Records describe an intent. A failed rename or crash can leave the
+            // previous version in place, so always resolve from the source.
+            if self.storage.metadata_path(id).try_exists()? {
+                updates.push(self.storage.read_metadata(id)?);
+            } else {
+                self.index.remove(id)?;
+                self.vectors.remove(id);
+                self.storage.clear_previews(id);
             }
         }
         if !updates.is_empty() {
@@ -163,108 +221,36 @@ impl LuminaLibrary {
         self.storage.read_metadata(id)
     }
 
-    fn rebuild_duplicate_hashes(&self, items: &[AssetMetadata]) {
-        let mut hashes = self
-            .duplicate_hashes
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        hashes.clear();
-        for meta in items {
-            if !meta.content_hash.trim().is_empty() {
-                hashes.insert(meta.content_hash.clone(), meta.clone());
-            }
-        }
-        let mut visuals = self
-            .duplicate_visuals
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        visuals.clear();
-        visuals.extend(
-            items
-                .iter()
-                .filter(|meta| !meta.visual_hash.trim().is_empty())
-                .cloned(),
-        );
-    }
-
-    fn update_duplicate_hash(&self, meta: &AssetMetadata) {
-        let mut hashes = self
-            .duplicate_hashes
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        hashes.retain(|_, existing| existing.id != meta.id);
-        if !meta.content_hash.trim().is_empty() {
-            hashes.insert(meta.content_hash.clone(), meta.clone());
-        }
-        let mut visuals = self
-            .duplicate_visuals
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        visuals.retain(|existing| existing.id != meta.id);
-        if !meta.visual_hash.trim().is_empty() {
-            visuals.push(meta.clone());
-        }
-    }
-
-    fn remove_duplicate_hash(&self, id: &str) {
-        self.duplicate_hashes
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, meta| meta.id != id);
-        self.duplicate_visuals
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|meta| meta.id != id);
-    }
-
-    /// Fast preflight before copying a large download to a network share.
-    /// A miss still requires the full duplicate check when committing.
-    pub fn cached_duplicate(&self, hash: &str) -> Option<AssetMetadata> {
-        self.duplicate_hashes
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(hash)
-            .cloned()
-    }
-
-    /// Finds an existing asset with identical bytes. Older metadata without a
-    /// stored hash is hashed lazily so deduplication also covers pre-upgrade data.
     pub fn find_duplicate_by_hash(
         &self,
         hash: &str,
         exclude_id: Option<&str>,
     ) -> Result<Option<AssetMetadata>> {
-        if hash.trim().is_empty() {
+        if hash.is_empty() {
             return Ok(None);
         }
-        if let Some(meta) = self.cached_duplicate(hash)
-            && exclude_id != Some(meta.id.as_str())
-        {
-            return Ok(Some(meta));
-        }
-        for meta in self.storage.scan_all_metadata()? {
-            if exclude_id == Some(meta.id.as_str()) {
+        for item in self.index.hash_matches(hash)? {
+            if exclude_id == Some(&item.id) {
                 continue;
             }
-            let candidate_hash = if meta.content_hash.is_empty() {
-                let path = self.storage.original_path(&meta);
-                if !path.is_file() {
-                    continue;
-                }
-                sha256_file(&path)?
-            } else {
-                meta.content_hash.clone()
+            let Ok(meta) = self.get(&item.id) else {
+                continue;
             };
-            if candidate_hash == hash {
+            let path = self.storage.original_path(&meta);
+            if !path.is_file() {
+                continue;
+            }
+            if meta.external_path.is_some() || meta.content_hash.is_empty() {
+                if sha256_file(&path).is_ok_and(|v| v == hash) {
+                    return Ok(Some(meta));
+                }
+            } else if meta.content_hash == hash && fs::metadata(path)?.len() == meta.file_size {
                 return Ok(Some(meta));
             }
         }
         Ok(None)
     }
 
-    /// Finds byte-identical or perceptually identical image imports. The
-    /// perceptual fallback is deliberately limited to same-kind, near-same-size
-    /// images and a small Hamming distance to avoid merging unrelated flat art.
     pub fn find_duplicate_for_import(
         &self,
         candidate: &AssetMetadata,
@@ -272,138 +258,132 @@ impl LuminaLibrary {
         if let Some(existing) = self.find_duplicate_by_hash(&candidate.content_hash, None)? {
             return Ok(Some(existing));
         }
-        if candidate.visual_hash.is_empty()
-            || !matches!(
-                candidate.kind,
-                crate::models::MediaKind::Image | crate::models::MediaKind::AnimatedImage
-            )
+        // A single frame cannot identify an animation. Flat art and low-information
+        // hashes are also ambiguous, so require byte equality for these.
+        let Ok(hash) = u64::from_str_radix(&candidate.visual_hash, 16) else {
+            return Ok(None);
+        };
+        if candidate.kind != models::MediaKind::Image
+            || !(8..=56).contains(&hash.count_ones())
+            || candidate.colors.len() < 2
+            || candidate.width == 0
+            || candidate.height == 0
         {
             return Ok(None);
         }
-        let candidate_hash = u64::from_str_radix(&candidate.visual_hash, 16).ok();
-        let Some(candidate_hash) = candidate_hash else {
-            return Ok(None);
-        };
-        let visuals = self
-            .duplicate_visuals
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        for existing in visuals {
+        for id in self.index.visual_matches(candidate)? {
+            let Ok(existing) = self.get(&id) else {
+                continue;
+            };
             if existing.id == candidate.id
-                || existing.kind != candidate.kind
-                || existing.width.abs_diff(candidate.width) > candidate.width / 20
-                || existing.height.abs_diff(candidate.height) > candidate.height / 20
+                || existing.width < candidate.width
+                || existing.height < candidate.height
+                || existing.colors.len() < 2
             {
                 continue;
             }
-            let Some(hash) = u64::from_str_radix(&existing.visual_hash, 16).ok() else {
-                continue;
+            let similar = |a: &AssetMetadata, b: &AssetMetadata| {
+                a.colors.iter().filter(|c| c.ratio >= 0.05).all(|c| {
+                    let Some(rgb) = models::parse_hex_color(&c.hex) else {
+                        return false;
+                    };
+                    b.colors.iter().any(|d| {
+                        (d.ratio - c.ratio).abs() < 0.08
+                            && models::parse_hex_color(&d.hex).is_some_and(|other| {
+                                rgb.0.abs_diff(other.0) <= 14
+                                    && rgb.1.abs_diff(other.1) <= 14
+                                    && rgb.2.abs_diff(other.2) <= 14
+                            })
+                    })
+                })
             };
-            if (candidate_hash ^ hash).count_ones() <= 4 {
+            let path = self.storage.original_path(&existing);
+            if similar(candidate, &existing)
+                && similar(&existing, candidate)
+                && path.is_file()
+                && (existing.external_path.is_none()
+                    || sha256_file(&path).is_ok_and(|v| v == existing.content_hash))
+            {
                 return Ok(Some(existing));
             }
         }
         Ok(None)
     }
 
-    /// Moves an externally referenced file into the library and turns the asset
-    /// into an owned library file. The original is removed after metadata commits.
     pub fn migrate_external(&mut self, id: &str) -> Result<AssetMetadata> {
-        let _writer = self.storage.lock_writes()?;
         let current = self.get(id)?;
-        let Some(source_raw) = current.external_path.clone() else {
-            return Ok(current);
-        };
-        let source = PathBuf::from(source_raw);
-        if !source.is_file() {
-            bail!("原素材不存在：{}", source.display());
+        let source = PathBuf::from(
+            current
+                .external_path
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("已迁入素材库，请刷新"))?,
+        );
+        if current.external_owner.is_some() {
+            bail!("请在来源设备迁移");
         }
-        let destination = self.storage.asset_dir(&current.id).join(&current.filename);
-        if destination.exists() {
-            bail!("素材库目标文件已存在");
-        }
-        let staging = destination.with_file_name(format!(".{}.migration", Ulid::new()));
-        fs::copy(&source, &staging).map_err(|e| {
-            anyhow::anyhow!(
-                "迁移素材失败，无法读取或复制原文件 {}：{e}",
-                source.display()
-            )
-        })?;
-        if let Err(error) = fs::rename(&staging, &destination) {
-            let _ = fs::remove_file(&staging);
-            return Err(error.into());
-        }
-        self.finish_external_migration(current, source, destination, true)
+        let staged = self
+            .storage
+            .asset_dir(id)
+            .join(format!(".{}.migration", Ulid::new()));
+        let result = (|| {
+            fs::copy(&source, &staged)?;
+            // Legacy references have no device identity. Only the owning
+            // desktop client can retire a source after checking the receipt.
+            let verified = VerifiedMigration::read(&staged)?;
+            self.migrate_staged(id, verified, None)
+        })();
+        let _ = fs::remove_file(staged);
+        result
     }
 
-    /// Completes migration from bytes supplied by the desktop app. This is used
-    /// when macOS grants the GUI process access to a dragged file but does not
-    /// grant the bundled background server the same access.
-    pub fn migrate_external_from_bytes(&mut self, id: &str, bytes: &[u8]) -> Result<AssetMetadata> {
-        let _writer = self.storage.lock_writes()?;
-        let current = self.get(id)?;
-        let Some(source_raw) = current.external_path.clone() else {
-            return Ok(current);
-        };
-        if bytes.is_empty() {
-            bail!("原素材为空");
-        }
-        let source = PathBuf::from(source_raw);
-        let destination = self.storage.asset_dir(&current.id).join(&current.filename);
-        if destination.exists() {
-            bail!("素材库目标文件已存在");
-        }
-        atomic_write(&destination, bytes, false).map_err(|e| {
-            anyhow::anyhow!(
-                "迁移素材失败，无法写入素材库 {}：{e}",
-                destination.display()
-            )
-        })?;
-        self.finish_external_migration(current, source, destination, false)
-    }
-
-    fn finish_external_migration(
+    /// The desktop client stages a stream in the asset directory. Verify the
+    /// bytes on disk before taking the writer lock and rechecking ownership.
+    pub fn migrate_staged(
         &mut self,
-        current: AssetMetadata,
-        source: PathBuf,
-        destination: PathBuf,
-        remove_source: bool,
+        id: &str,
+        verified: VerifiedMigration,
+        owner: Option<&str>,
     ) -> Result<AssetMetadata> {
+        storage::validate_asset_id(id)?;
+        let VerifiedMigration {
+            path: staged,
+            size,
+            hash,
+            modified,
+        } = verified;
+        let _writer = self.storage.lock_writes()?;
+        let disk = staged.symlink_metadata()?;
+        if staged.parent() != Some(self.storage.asset_dir(id).as_path())
+            || !disk.is_file()
+            || disk.len() != size
+            || disk.modified()? != modified
+        {
+            bail!("无效或已变化的迁移暂存文件");
+        }
+        let current = self.get(id)?;
+        if current.external_path.is_none() {
+            bail!("已由其他窗口迁入，请刷新素材库");
+        }
+        if current.external_owner.is_some() && current.external_owner.as_deref() != owner {
+            bail!("请在来源设备迁移");
+        }
+        if size == 0 || size != current.file_size || hash != current.content_hash {
+            bail!("原文件已变化或传输不完整，已保留原文件");
+        }
+        let dest = self.storage.asset_dir(id).join(&current.filename);
+        if dest.try_exists()? {
+            // A prior process may have stopped between the two renames.
+            if sha256_file(&dest)? != hash {
+                bail!("库内存在不同的同名文件，已停止迁移");
+            }
+        } else {
+            fs::rename(staged, &dest)?;
+        }
         let mut next = current.clone();
         next.external_path = None;
-        next.file_size = fs::metadata(&destination)?.len();
-        next.content_hash = sha256_file(&destination)?;
+        next.external_owner = None;
         next.modified_at = Utc::now();
-        if let Err(err) = self.persist_batch(
-            std::slice::from_ref(&current),
-            std::slice::from_ref(&next),
-            None,
-        ) {
-            let _ = fs::remove_file(&destination);
-            return Err(err);
-        }
-        if remove_source && let Err(error) = fs::remove_file(&source) {
-            let rollback = self.persist_batch(
-                std::slice::from_ref(&next),
-                std::slice::from_ref(&current),
-                None,
-            );
-            let _ = fs::remove_file(&destination);
-            if let Err(rollback_error) = rollback {
-                return Err(anyhow::anyhow!(
-                    "已写入素材库但无法移除原文件 {}，且回滚失败：{}；原始错误：{}",
-                    source.display(),
-                    rollback_error,
-                    error
-                ));
-            }
-            return Err(anyhow::anyhow!(
-                "无法移除原文件 {}，迁移已回滚：{}",
-                source.display(),
-                error
-            ));
-        }
+        self.persist_batch(&[current], std::slice::from_ref(&next), None)?;
         Ok(next)
     }
 
@@ -453,9 +433,6 @@ impl LuminaLibrary {
             }
             return Err(err);
         }
-        for meta in updated {
-            self.update_duplicate_hash(meta);
-        }
         Ok(())
     }
 
@@ -468,7 +445,7 @@ impl LuminaLibrary {
             return Err(err);
         }
         self.vectors.remove(id);
-        self.remove_duplicate_hash(id);
+        self.storage.clear_previews(id);
         for frame in &mut self.undo_stack {
             frame.record.previous_states.retain(|m| m.id != id);
             frame.applied.retain(|m| m.id != id);
@@ -530,6 +507,7 @@ impl LuminaLibrary {
             bail!("folder name must not be empty");
         }
         let _writer = self.storage.lock_writes()?;
+        self.refresh_locked(false)?;
         let previous = self.storage.read_folders()?;
         let mut next = previous.clone();
         next.retain(|f| f.trim() != old);
@@ -593,6 +571,13 @@ impl LuminaLibrary {
 
         // Phase 1: load every target once (duplicate asset ids are merged in order).
         let _writer = self.storage.lock_writes()?;
+        if proposal
+            .patches
+            .iter()
+            .any(|p| p.add_existing_folder.is_some())
+        {
+            self.refresh_locked(false)?;
+        }
         let mut positions = HashMap::new();
         let mut originals: Vec<AssetMetadata> = Vec::new();
         let mut updated: Vec<AssetMetadata> = Vec::new();
@@ -741,6 +726,7 @@ impl LuminaLibrary {
             restore!(notes);
             restore!(ai_caption);
             restore!(rating);
+            restore!(favorite);
             meta.modified_at = Utc::now();
             restored.push(meta);
         }
@@ -808,6 +794,9 @@ fn apply_patch(meta: &mut AssetMetadata, patch: &AssetPatch) -> Result<()> {
     if let Some(notes) = &patch.set_notes {
         meta.notes = notes.clone();
     }
+    if let Some(favorite) = patch.set_favorite {
+        meta.favorite = favorite;
+    }
     if let Some(rating) = patch.set_rating {
         meta.rating = rating.min(5);
     }
@@ -838,12 +827,12 @@ mod tests {
     }
 
     #[test]
-    fn external_import_deduplicates_and_migrates_without_losing_source_until_migration() {
+    fn legacy_external_import_deduplicates_and_keeps_unowned_source() {
         let (mut lib, dir) = temp_library();
         let source = dir.join("outside.jpg");
         fs::write(&source, b"same bytes").unwrap();
         let pending = lib.storage.prepare_external_file(&source).unwrap();
-        let external = pending.commit(&lib).unwrap();
+        let external = pending.commit(&mut lib).unwrap();
         assert_eq!(
             lib.storage.original_path(&external),
             source.canonicalize().unwrap()
@@ -873,9 +862,132 @@ mod tests {
 
         let migrated = lib.migrate_external(&external.id).unwrap();
         assert!(migrated.external_path.is_none());
-        assert!(!source.exists());
+        assert_eq!(fs::read(&source).unwrap(), b"same bytes");
         assert!(lib.storage.original_path(&migrated).exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn journal_failure_keeps_original_and_tags() {
+        let (mut lib, dir) = temp_library();
+        let original = import(&lib, "kept.jpg", &["original"], "");
+        let log = lib.storage.changes_path();
+        fs::remove_file(&log).unwrap();
+        fs::create_dir(&log).unwrap();
+        let mut edited = original.clone();
+        edited.tags.clear();
+        assert!(lib.save(&edited).is_err());
+        assert!(lib.delete(&original.id).is_err());
+        assert_eq!(lib.get(&original.id).unwrap().tags, original.tags);
+        assert_eq!(
+            lib.index.indexed_asset(&original.id).unwrap().unwrap().tags,
+            original.tags
+        );
+        assert_eq!(
+            fs::read(lib.storage.original_path(&original)).unwrap(),
+            b"fake"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn independent_caches_deduplicate_and_recover_truncated_journal() {
+        let (mut a, dir) = temp_library();
+        let mut b = LuminaLibrary::open_with_cache(&dir, dir.join("second")).unwrap();
+        let start = b.revision();
+        let first = a.storage.prepare_bytes("first.png", b"same").unwrap();
+        let second = b.storage.prepare_bytes("second.png", b"same").unwrap();
+        let item = first.commit_unique(&mut a, false, Some("art")).unwrap().0;
+        let (duplicate, created) = second.commit_unique(&mut b, false, None).unwrap();
+        assert!(!created);
+        assert_eq!(duplicate.id, item.id);
+        assert!(b.changed_ids(&start).unwrap().unwrap().contains(&item.id));
+        assert_eq!(b.delete_folder("art").unwrap(), 1);
+        let other = a.storage.prepare_bytes("new.png", b"different").unwrap();
+        assert!(
+            other
+                .commit_clip(&mut a, Some("art"))
+                .unwrap()
+                .folders
+                .is_empty()
+        );
+        b.refresh_if_changed().unwrap();
+        let previous = b.revision();
+        fs::write(a.storage.changes_path(), b"").unwrap();
+        a.storage.import_bytes("added.png", b"another").unwrap();
+        b.refresh_if_changed().unwrap();
+        assert_eq!(b.index.count().unwrap(), 3);
+        assert!(b.changed_ids(&previous).unwrap().is_none());
+        a.delete(&item.id).unwrap();
+        let retry = b.storage.prepare_bytes("retry.png", b"same").unwrap();
+        assert!(retry.commit_unique(&mut b, false, None).unwrap().1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn staged_migration_checks_owner_content_and_stale_windows() {
+        let (mut lib, dir) = temp_library();
+        let source = dir.join("original.png");
+        fs::write(&source, b"abcd").unwrap();
+        let mut pending = lib.storage.prepare_external_file(&source).unwrap();
+        pending.meta.external_owner = Some("first".into());
+        let id = pending.commit(&mut lib).unwrap().id;
+        let stage = lib.storage.asset_dir(&id).join(".test.migration");
+        let mut run = |owner: &str, data: &[u8]| {
+            fs::write(&stage, data).unwrap();
+            lib.migrate_staged(&id, VerifiedMigration::read(&stage).unwrap(), Some(owner))
+        };
+        assert!(run("other", b"abcd").is_err());
+        assert!(run("first", b"wxyz").is_err());
+        let migrated = run("first", b"abcd").unwrap();
+        fs::write(&source, b"replacement").unwrap();
+        assert!(run("first", b"abcd").is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"replacement");
+        assert_eq!(
+            fs::read(lib.storage.original_path(&migrated)).unwrap(),
+            b"abcd"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sparse_and_common_facets_preserve_order_pagination_and_updates() {
+        let index = LibraryIndex::open_in_memory().unwrap();
+        let mut items: Vec<AssetMetadata> = (0..600)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("{i:03}"), "filename": "a.jpg", "kind": "image",
+                    "tags": ["common", if i % 10 == 0 { "rare" } else { "other" }],
+                    "folders": [if i % 20 == 0 { "album" } else { "all" }],
+                    "added_at": "2025-01-01T00:00:00Z", "modified_at": "2025-01-01T00:00:00Z"
+                }))
+                .unwrap()
+            })
+            .collect();
+        index.rebuild(&items).unwrap();
+        let ids = |f: &SearchFilter| {
+            index
+                .query(f)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>()
+        };
+        let mut filter = SearchFilter {
+            include_tags: vec!["common".into()],
+            limit: Some(2),
+            offset: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(ids(&filter), ["598", "597"]);
+        filter.include_tags.push("rare".into());
+        filter.folder = Some("album".into());
+        assert_eq!(ids(&filter), ["560", "540"]);
+        items[560].tags.push("hidden".into());
+        index.upsert(&items[560]).unwrap();
+        filter.exclude_tags.push("hidden".into());
+        index.remove("540").unwrap();
+        assert_eq!(ids(&filter), ["520", "500"]);
     }
 
     #[test]
@@ -1081,11 +1193,20 @@ mod tests {
     #[test]
     fn clips_use_only_existing_folders_and_never_restore_a_deleted_one() {
         let (mut lib, dir) = temp_library();
-        let stage = || lib.storage.prepare_bytes("clip.png", b"original").unwrap();
-        let empty = stage().commit_clip(&lib, Some("网页采集")).unwrap();
+        let storage = lib.storage.clone();
+        let stage = || {
+            storage
+                .prepare_bytes("clip.png", Ulid::new().to_string().as_bytes())
+                .unwrap()
+        };
+        let empty = stage().commit_clip(&mut lib, Some("网页采集")).unwrap();
         assert!(empty.folders.is_empty());
         lib.create_folder("海报").unwrap();
-        let clip = stage().commit_clip(&lib, Some("海报")).unwrap();
+        let clip = storage
+            .prepare_bytes("clip.png", b"original")
+            .unwrap()
+            .commit_clip(&mut lib, Some("海报"))
+            .unwrap();
         assert_eq!(clip.folders, ["海报"]);
         let downloading = stage();
         let mut edited = clip.clone();
@@ -1094,7 +1215,7 @@ mod tests {
         edited.notes = "记录".into();
         lib.save(&edited).unwrap();
         assert_eq!(lib.delete_folder("海报").unwrap(), 1);
-        let late = downloading.commit_clip(&lib, Some("海报")).unwrap();
+        let late = downloading.commit_clip(&mut lib, Some("海报")).unwrap();
         assert!(late.folders.is_empty());
         let saved = lib.get(&clip.id).unwrap();
         assert_eq!(saved.folders, ["其他"]);
@@ -1106,7 +1227,7 @@ mod tests {
         );
         let pending = lib.storage.prepare_bytes("second.png", b"second").unwrap();
         assert_eq!(
-            pending.commit_clip(&lib, Some("其他")).unwrap().folders,
+            pending.commit_clip(&mut lib, Some("其他")).unwrap().folders,
             ["其他"]
         );
         lib.rebuild_index().unwrap();
@@ -1137,7 +1258,7 @@ mod tests {
         let mut pending = lib.storage.prepare_bytes("b.png", b"data").unwrap();
         pending.meta.folders = vec!["指定".into()];
         assert_eq!(lib.rebuild_index().unwrap(), 0);
-        let meta = pending.commit(&lib).unwrap();
+        let meta = pending.commit(&mut lib).unwrap();
         assert_eq!(lib.index.count().unwrap(), 1);
         lib.apply_auto_tags(&ChangeProposal {
             proposal_id: "auto".into(),
@@ -1280,6 +1401,7 @@ mod tests {
                     add_tags: vec![" 新 ".into(), "#新".into()],
                     remove_tags: vec!["旧".into()],
                     set_rating: Some(9),
+                    set_favorite: Some(true),
                     ..Default::default()
                 },
                 AssetPatch {
@@ -1294,8 +1416,10 @@ mod tests {
         let after = lib.get(&a.id).unwrap();
         assert_eq!(after.tags, vec!["新", "再加"]);
         assert_eq!(after.rating, 5);
+        assert!(after.favorite);
 
         assert_eq!(lib.undo_last().unwrap().as_deref(), Some("bad"));
+        assert!(!lib.get(&a.id).unwrap().favorite);
         assert_eq!(lib.get(&a.id).unwrap().tags, vec!["旧"]);
         assert_eq!(lib.undo_last().unwrap(), None);
         fs::remove_dir_all(dir).ok();

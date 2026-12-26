@@ -2,65 +2,67 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <title>Lumina 灵感采集器</title>
+  <title>Lumina 采集器</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
-  <div class="card">
-    <header class="header">
-      <h1>Lumina 采集器</h1>
-      <span id="status-badge" class="badge offline">检测中...</span>
-    </header>
+  <header>
+    <h1>Lumina</h1>
+    <button id="status-badge" class="badge" aria-live="polite" type="button" title="重新检查连接并同步分类">正在连接…</button>
+  </header>
+  <button id="update-collector" type="button" hidden></button>
 
-    <div class="actions">
-      <button id="collect-page-btn" class="primary-btn" type="button">采集当前页面图片和视频</button>
-      <p id="collect-result" class="hint">也可右键任意图片/视频，或直接拖到页面顶部玻璃条</p>
+  <section class="destination">
+    <div class="row">
+      <label for="defaultFolder">保存到</label>
+      <select id="defaultFolder" disabled><option value="">不归类</option></select>
+      <button id="refresh-folders-btn" class="icon" type="button" title="同步 App 中的文件夹" aria-label="同步文件夹">
+        <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.4 7a5.5 5.5 0 1 0-.85 4M13.5 3v4h-4"/></svg>
+      </button>
     </div>
+    <label class="row toggle">
+      <input id="autoTag" type="checkbox" checked />
+      <span>Agent 自动打标签（视频发送原片）</span>
+    </label>
+  </section>
 
-    <section class="manual-video">
-      <label for="video-url">图片或视频地址</label>
-      <div class="video-url-row">
-        <input
-          id="video-url"
-          type="url"
-          inputmode="url"
-          placeholder="粘贴媒体直链或视频分享链接"
-          autocomplete="off"
-          spellcheck="false"
-        />
-        <button id="collect-video-btn" class="secondary-btn compact-btn" type="button">采集</button>
-      </div>
-      <progress id="video-progress" max="100" aria-label="视频采集进度" hidden></progress>
-      <p id="video-url-result" class="hint" aria-live="polite">支持 X、YouTube、B站、TikTok、Instagram 和 Facebook 的公开视频。</p>
-    </section>
+  <section class="actions">
+    <div class="row">
+      <button id="collect-page-btn" class="primary" type="button" title="扫描当前页的图片和视频">
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5v8m-3.25-3.25L8 9.5l3.25-3.25M2 10v3.5h12V10"/></svg>
+        采集当前页
+      </button>
+      <button id="stop-page-btn" type="button" hidden>停止</button>
+    </div>
+    <progress id="page-progress" aria-label="整页采集进度" hidden></progress>
+    <p id="collect-result" role="status"></p>
+    <button id="retry-page-btn" type="button" hidden>重试失败项</button>
+  </section>
 
-    <section class="form">
-      <label>
-        <span>服务地址</span>
-        <input id="baseUrl" type="url" placeholder="http://127.0.0.1:41590 或 https://nas.example.com/lumina" autocomplete="off" spellcheck="false" />
-      </label>
-      <label>
-        <span>API Token（从菜单栏「复制 API Token」获取）</span>
-        <input id="token" type="password" placeholder="粘贴 API Token" autocomplete="off" />
-      </label>
-      <div class="field-group">
-        <label for="defaultFolder">默认归类文件夹</label>
-        <div class="folder-row">
-          <select id="defaultFolder" aria-label="默认归类文件夹" disabled>
-            <option value="">不归类</option>
-          </select>
-          <button id="refresh-folders-btn" class="icon-btn" type="button" title="同步软件内文件夹" aria-label="同步软件内文件夹">↻</button>
-        </div>
-      </div>
-      <p class="hint">只能选择已有分类，请在 Lumina 中新建文件夹。</p>
-      <label class="toggle">
-        <input id="autoTag" type="checkbox" checked />
-        <span>入库后自动调用 Agent 打标签</span>
-      </label>
-      <button id="save-btn" class="secondary-btn" type="button">保存设置</button>
-      <p id="save-feedback" class="hint status-text" aria-live="polite"></p>
-    </section>
-  </div>
+  <section class="address">
+    <label for="video-url">图片或视频地址</label>
+    <div class="row manual">
+      <input id="video-url" type="url" inputmode="url" placeholder="粘贴直链或分享链接" title="支持媒体直链、X 帖子和公开视频链接，回车采集" autocomplete="off" spellcheck="false" />
+      <button id="collect-video-btn" type="button">采集</button>
+    </div>
+    <progress id="video-progress" max="100" aria-label="链接采集进度" hidden></progress>
+    <p id="video-url-result" role="status"></p>
+  </section>
+
+  <details id="connection">
+    <summary>连接设置</summary>
+    <p id="pair-status" role="status">跟随 App 切换素材库，无需填写端口或凭据。</p>
+    <button id="pair-btn" type="button" class="primary">与 Lumina 配对</button>
+    <details id="manual-connection">
+    <summary>手动连接其他服务</summary>
+    <label for="baseUrl">服务地址</label>
+    <input id="baseUrl" type="url" placeholder="http://127.0.0.1:41590" autocomplete="off" spellcheck="false" />
+    <label for="token">API Token</label>
+    <input id="token" type="password" placeholder="粘贴 App 中复制的连接或 API Token" autocomplete="off" />
+    <button id="save-btn" type="button">验证并使用固定连接</button>
+    </details>
+  </details>
+  <p id="save-feedback" role="status"></p>
   <script src="../src/media_candidates.js"></script>
   <script src="popup.js"></script>
 </body>

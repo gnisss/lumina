@@ -28,26 +28,47 @@ func launchctl(_ arguments: [String]) -> Bool {
 let service = "com.lumina.server"
 let domain = "gui/\(getuid())"
 let plist = URL.homeDirectory.appending(path: "Library/LaunchAgents/\(service).plist")
-func restartBundledService() {
+func restartBundledService() -> Bool {
     guard let data = try? Data(contentsOf: plist),
           let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
           let command = (dict["ProgramArguments"] as? [String])?.first,
-          command == app.appending(path: "Contents/MacOS/lumina-server").path,
-          launchctl(["bootout", "\(domain)/\(service)"]) else { return }
-    _ = launchctl(["bootstrap", domain, plist.path])
+          command == app.appending(path: "Contents/MacOS/lumina-server").path else { return true }
+    let label = "\(domain)/\(service)"
+    if launchctl(["print", label]) && !launchctl(["bootout", label]) { return false }
+    return launchctl(["bootstrap", domain, plist.path])
 }
 
 func swap() -> Bool {
     renamex_np(app.path, candidate.path, UInt32(RENAME_SWAP)) == 0
 }
 
-@MainActor func launch() async -> Bool {
+@MainActor func launch(checkStartup: Bool = false) async -> Bool {
+    let nonce = UUID().uuidString
+    let receipt = stage.appending(path: nonce)
     let config = NSWorkspace.OpenConfiguration()
+    if checkStartup { config.arguments = ["--lumina-update", id.uuidString, nonce] }
     config.createsNewApplicationInstance = true
     config.promptsUserIfNeeded = false
     guard let running = try? await NSWorkspace.shared.openApplication(at: app, configuration: config) else { return false }
-    try? await Task.sleep(for: .seconds(3))
-    return !running.isTerminated
+    guard checkStartup else { return !running.isTerminated }
+    for _ in 0..<720 {
+        if running.isTerminated { return false }
+        if let answer = try? String(contentsOf: receipt, encoding: .utf8) {
+            if answer == "ready" {
+                try? await Task.sleep(for: .seconds(3))
+                return !running.isTerminated
+            }
+            break
+        }
+        try? await Task.sleep(for: .milliseconds(250))
+    }
+    running.terminate()
+    for _ in 0..<100 {
+        if running.isTerminated { return false }
+        try? await Task.sleep(for: .milliseconds(100))
+    }
+    NSWorkspace.shared.activateFileViewerSelecting([candidate])
+    failure("新版未完成启动验证，且尚未退出。原版本已保留在打开的目录中。")
 }
 
 @MainActor func failure(_ message: String) -> Never {
@@ -71,8 +92,7 @@ guard swap() else {
     _ = await launch()
     failure("无法替换应用，已保留原版本。请检查应用程序目录权限。")
 }
-restartBundledService()
-if await launch() {
+if restartBundledService(), await launch(checkStartup: true) {
     try? files.removeItem(at: stage)
     exit(0)
 }
@@ -80,7 +100,7 @@ guard swap() else {
     NSWorkspace.shared.activateFileViewerSelecting([candidate])
     failure("新版未能启动，请从已打开的目录恢复原版本。")
 }
-restartBundledService()
+let restarted = restartBundledService()
 try? files.removeItem(at: stage)
-_ = await launch()
-failure("新版未能启动，已恢复原版本。")
+let reopened = await launch()
+failure(restarted && reopened ? "新版未通过启动验证，已恢复原版本。" : "已还原应用文件，请手动检查原版本与后台服务。")

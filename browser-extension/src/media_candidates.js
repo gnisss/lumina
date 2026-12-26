@@ -68,6 +68,7 @@
 
   function parseHttpUrl(rawUrl, baseUrl) {
     if (!rawUrl) return null;
+    if (rawUrl instanceof URL) return /^(https?):$/.test(rawUrl.protocol) ? rawUrl : null;
     try {
       if (typeof rawUrl !== "string" && typeof rawUrl.href === "string") rawUrl = rawUrl.href;
       if (typeof rawUrl !== "string") return null;
@@ -112,10 +113,14 @@
     return Boolean(format && /(?:^|\/)(mp4|m4v|mov|webm|mkv|avi|m3u8|mpd|ts)$/i.test(format));
   }
 
+  function decodedPath(url) {
+    try { return decodeURIComponent(url.pathname); } catch { return url.pathname; }
+  }
+
   function isLikelyThumbnailUrl(rawUrl, baseUrl) {
     const u = parseHttpUrl(rawUrl, baseUrl);
     if (!u) return false;
-    const value = `${decodeURIComponent(u.pathname)}${u.search}`.toLowerCase();
+    const value = `${decodedPath(u)}${u.search}`.toLowerCase();
     if (THUMBNAIL_TOKEN_RE.test(value)) return true;
     for (const key of ["w", "width", "h", "height", "size", "max-w", "max-h"]) {
       const number = Number(u.searchParams.get(key));
@@ -130,7 +135,7 @@
   function mediaCandidateQualityScore(rawUrl, baseUrl) {
     const u = parseHttpUrl(rawUrl, baseUrl);
     if (!u) return 0;
-    const value = `${decodeURIComponent(u.pathname)}${u.search}`;
+    const value = `${decodedPath(u)}${u.search}`;
     let score = 0;
     if (ORIGINAL_TOKEN_RE.test(value)) score += 360;
     if (isLikelyThumbnailUrl(u)) score -= 520;
@@ -171,7 +176,7 @@
     const format = u.searchParams.get("format") || u.searchParams.get("fm") || u.searchParams.get("filetype") || u.searchParams.get("mime");
     if (format && /^(jpe?g|png|webp|avif|gif|bmp|tiff?|svg|mp4|m4v|mov|webm|mkv|avi|m3u8|mpd|ts)$/i.test(format)) return false;
     if (isKnownMediaHost(u.hostname)) return false;
-    const path = decodeURIComponent(u.pathname).toLowerCase();
+    const path = decodedPath(u).toLowerCase();
     return /\/(?:pin|post|status|article|articles|search|explore|profile|profiles|user|users|question|questions|video|videos|watch|reel|reels|shorts|thread|threads)(?:\/|$)/.test(path)
       || path === "/"
       || path.endsWith("/");

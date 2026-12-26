@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "Lumina 灵感采集器",
-  "version": "0.2.3",
+  "version": "0.2.9",
   "description": "一键采集 Pinterest、X（Twitter）及任意网站的最高分辨率原图与视频素材到本地 Lumina 灵感库",
   "permissions": [
     "contextMenus",
     "storage",
+    "nativeMessaging",
     "activeTab",
     "scripting",
     "webNavigation"

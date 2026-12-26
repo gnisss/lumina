@@ -1,39 +1,10 @@
 import Foundation
 
 private final class DirectRequest: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-}
-
-private final class UploadTaskDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate, @unchecked Sendable {
     private let progressHandler: (@Sendable (Double) -> Void)?
-    private let completionHandler: @Sendable (Result<(Data, HTTPURLResponse), Error>) -> Void
-    private var response: HTTPURLResponse?
-    private var responseData = Data()
 
-    init(
-        progressHandler: (@Sendable (Double) -> Void)?,
-        completionHandler: @escaping @Sendable (Result<(Data, HTTPURLResponse), Error>) -> Void
-    ) {
-        self.progressHandler = progressHandler
-        self.completionHandler = completionHandler
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-    ) {
-        self.response = response as? HTTPURLResponse
-        completionHandler(.allow)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        responseData.append(data)
+    init(progress: (@Sendable (Double) -> Void)? = nil) {
+        progressHandler = progress
     }
 
     func urlSession(
@@ -47,23 +18,9 @@ private final class UploadTaskDelegate: NSObject, URLSessionDataDelegate, URLSes
         progressHandler?(min(1, max(0, Double(totalBytesSent) / Double(totalBytesExpectedToSend))))
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error {
-            completionHandler(.failure(error))
-        } else if let response {
-            completionHandler(.success((responseData, response)))
-        } else {
-            completionHandler(.failure(URLError(.badServerResponse)))
-        }
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping @Sendable (URLRequest?) -> Void
-    ) {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
     }
 }
@@ -72,6 +29,12 @@ struct LuminaClient: Sendable {
     private static let session = URLSession(configuration: .ephemeral, delegate: DirectRequest(), delegateQueue: nil)
     let baseURL: URL
     let token: String
+
+    struct Delta: Decodable, Sendable {
+        let items: [ServerAsset]
+        let removed: [String]
+        let folders: [FolderEntry]
+    }
 
     struct ServerHealth: Decodable, Sendable {
         let ok: Bool
@@ -83,9 +46,11 @@ struct LuminaClient: Sendable {
         let cacheDir: String?
         let vlmModel: String
         let librarySignature: String?
+        let revision: String?
+        let delta: Delta?
 
         enum CodingKeys: String, CodingKey {
-            case ok, service
+            case ok, service, revision, delta
             case version
             case activeVideoJobs = "active_video_jobs"
             case totalAssets = "total_assets"
@@ -120,6 +85,7 @@ struct LuminaClient: Sendable {
         let fileSize: UInt64
         let contentHash: String?
         let externalPath: String?
+        let externalOwner: String?
         let addedAt: String?
         let modifiedAt: String?
         let durationMs: UInt64?
@@ -127,6 +93,7 @@ struct LuminaClient: Sendable {
         let tags: [String]
         let folders: [String]
         let rating: Int
+        let favorite: Bool?
         let notes: String
         let sourceURL: String?
         let pageURL: String?
@@ -135,12 +102,13 @@ struct LuminaClient: Sendable {
         let colors: [ServerSwatch]
 
         enum CodingKeys: String, CodingKey {
-            case id, filename, ext, kind, width, height, fps, tags, folders, rating, notes, colors
+            case id, filename, ext, kind, width, height, fps, tags, folders, rating, favorite, notes, colors
             case addedAt = "added_at"
             case modifiedAt = "modified_at"
             case fileSize = "file_size"
             case contentHash = "content_hash"
             case externalPath = "external_path"
+            case externalOwner = "external_owner"
             case durationMs = "duration_ms"
             case sourceURL = "source_url"
             case pageURL = "page_url"
@@ -157,6 +125,7 @@ struct LuminaClient: Sendable {
         var setAICaption: String?
         var setNotes: String?
         var setRating: Int?
+        var setFavorite: Bool?
 
         enum CodingKeys: String, CodingKey {
             case addTags = "add_tags"
@@ -166,6 +135,7 @@ struct LuminaClient: Sendable {
             case setAICaption = "set_ai_caption"
             case setNotes = "set_notes"
             case setRating = "set_rating"
+            case setFavorite = "set_favorite"
         }
     }
 
@@ -278,8 +248,9 @@ struct LuminaClient: Sendable {
         }
     }
 
-    func health() async throws -> ServerHealth {
-        let health: ServerHealth = try await request(path: "api/v1/health", method: "GET")
+    func health(since: String? = nil, signature: String? = nil) async throws -> ServerHealth {
+        let query = since.map { [URLQueryItem(name: "since", value: $0), URLQueryItem(name: "signature", value: signature)] } ?? []
+        let health: ServerHealth = try await request(path: "api/v1/health", queryItems: query, method: "GET")
         guard health.ok, health.service == "lumina-server" else {
             throw ClientError.badStatus(0, "目标不是可用的 Lumina 服务")
         }
@@ -294,7 +265,7 @@ struct LuminaClient: Sendable {
     func verify(expectedRoot: String? = nil) async throws -> String {
         let start = Date()
         let info = try await health()
-        if let expectedRoot, URL(fileURLWithPath: expectedRoot).standardizedFileURL.path != URL(fileURLWithPath: info.libraryRoot).standardizedFileURL.path {
+        if let expectedRoot, !ServerManager.sameDirectory(expectedRoot, info.libraryRoot) {
             throw ConnectionFailure("正在运行的服务使用了其他目录，当前选择尚未生效")
         }
         async let folders = listFolders()
@@ -316,63 +287,34 @@ struct LuminaClient: Sendable {
         return try await Snapshot(health: info, items: search(), folders: folders)
     }
 
-    private func uploadRequest(
-        _ request: URLRequest,
-        from body: Data,
-        progress: (@Sendable (Double) -> Void)?
-    ) async throws -> (Data, HTTPURLResponse) {
-        try await withCheckedThrowingContinuation { continuation in
-            let delegate = UploadTaskDelegate(progressHandler: progress) { result in
-                continuation.resume(with: result)
-            }
-            let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
-            let task = session.uploadTask(with: request, from: body)
-            task.resume()
-        }
-    }
-
-    private func uploadRequest(
-        _ request: URLRequest,
-        fromFile file: URL,
-        progress: (@Sendable (Double) -> Void)?
-    ) async throws -> (Data, HTTPURLResponse) {
-        try await withCheckedThrowingContinuation { continuation in
-            let delegate = UploadTaskDelegate(progressHandler: progress) { result in
-                continuation.resume(with: result)
-            }
-            let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
-            let task = session.uploadTask(with: request, fromFile: file)
-            task.resume()
-        }
-    }
-
     func upload(
-        _ file: URL,
-        folder: String? = nil,
-        progress: (@Sendable (Double) -> Void)? = nil
+        _ file: URL, folder: String? = nil, progress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> ImportEnvelope {
-        var queryItems = [URLQueryItem(name: "filename", value: file.lastPathComponent)]
-        if let folder, !folder.isEmpty { queryItems.append(URLQueryItem(name: "folder", value: folder)) }
-        var req = try makeRequest(path: "api/v1/upload", queryItems: queryItems, method: "POST")
-        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        let (data, response) = try await uploadRequest(req, fromFile: file, progress: progress)
-        try validate(response: response, data: data)
-        return try JSONDecoder().decode(ImportEnvelope.self, from: data)
+        try await upload(.file(file), filename: file.lastPathComponent, folder: folder, progress: progress)
     }
 
     func upload(
-        data: Data,
-        filename: String,
-        folder: String? = nil,
-        progress: (@Sendable (Double) -> Void)? = nil
+        data: Data, filename: String, folder: String? = nil, progress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> ImportEnvelope {
+        try await upload(.bytes(data), filename: filename, folder: folder, progress: progress)
+    }
+
+    private enum UploadSource { case file(URL), bytes(Data) }
+
+    private func upload(
+        _ source: UploadSource, filename: String, folder: String?, progress: (@Sendable (Double) -> Void)?
     ) async throws -> ImportEnvelope {
         var queryItems = [URLQueryItem(name: "filename", value: filename)]
         if let folder, !folder.isEmpty { queryItems.append(URLQueryItem(name: "folder", value: folder)) }
         var req = try makeRequest(path: "api/v1/upload", queryItems: queryItems, method: "POST")
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        let (responseData, response) = try await uploadRequest(req, from: data, progress: progress)
-        try validate(response: response, data: responseData)
-        return try JSONDecoder().decode(ImportEnvelope.self, from: responseData)
+        let delegate = DirectRequest(progress: progress)
+        let (data, response) = switch source {
+        case .file(let file): try await Self.session.upload(for: req, fromFile: file, delegate: delegate)
+        case .bytes(let bytes): try await Self.session.upload(for: req, from: bytes, delegate: delegate)
+        }
+        try validate(response: response, data: data)
+        return try JSONDecoder().decode(ImportEnvelope.self, from: data)
     }
 
     func ingestRemote(mediaURL: URL, sourceURL: URL? = nil, pageURL: URL? = nil, folder: String? = nil) async throws -> ImportEnvelope {
@@ -423,35 +365,50 @@ struct LuminaClient: Sendable {
         }
     }
 
+    static let deviceID: String = {
+        let key = "lumina.external.device"
+        if let id = UserDefaults.standard.string(forKey: key) { return id }
+        let id = UUID().uuidString
+        UserDefaults.standard.set(id, forKey: key)
+        return id
+    }()
+
     func importLocal(path: String, folder: String? = nil, preserveOriginal: Bool = false) async throws -> ImportEnvelope {
         struct LocalImportBody: Encodable {
             let path: String
             let folder: String?
             let preserveOriginal: Bool
+            let externalOwner: String?
             enum CodingKeys: String, CodingKey {
                 case path, folder
                 case preserveOriginal = "preserve_original"
+                case externalOwner = "external_owner"
             }
         }
         let data = try JSONEncoder().encode(LocalImportBody(
-            path: path, folder: folder?.isEmpty == false ? folder : nil, preserveOriginal: preserveOriginal
+            path: path, folder: folder?.isEmpty == false ? folder : nil, preserveOriginal: preserveOriginal,
+            externalOwner: preserveOriginal ? Self.deviceID : nil
         ))
         return try await request(path: "api/v1/import", method: "POST", body: data)
     }
 
-    func migrateAsset(id: String, sourceURL: URL? = nil) async throws -> ServerAsset {
-        let envelope: PatchEnvelope
-        if let sourceURL {
-            let bytes = try Data(contentsOf: sourceURL, options: [.mappedIfSafe])
-            var req = try makeRequest(path: "api/v1/assets/\(id)/migrate", method: "POST")
-            req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-            let (data, response) = try await Self.session.upload(for: req, from: bytes)
-            try validate(response: response, data: data)
-            envelope = try JSONDecoder().decode(PatchEnvelope.self, from: data)
-        } else {
-            envelope = try await request(path: "api/v1/assets/\(id)/migrate", method: "POST")
+    func migrateAsset(id: String, sourceURL: URL, expectedHash: String) async throws -> ServerAsset {
+        struct Receipt: Decodable {
+            let asset: ServerAsset
+            let migrated: Bool
+            let verified_hash: String?
         }
-        return envelope.asset
+        var req = try makeRequest(path: "api/v1/assets/\(id)/migrate",
+                                  queryItems: [URLQueryItem(name: "owner", value: Self.deviceID)], method: "POST")
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        let (data, response) = try await Self.session.upload(for: req, fromFile: sourceURL)
+        try validate(response: response, data: data)
+        let result = try JSONDecoder().decode(Receipt.self, from: data)
+        guard result.migrated, result.asset.id == id, result.asset.externalPath == nil,
+              result.verified_hash == expectedHash, result.asset.contentHash == expectedHash else {
+            throw ConnectionFailure("未收到匹配的迁移校验结果，已保留原件，请刷新并核对服务版本")
+        }
+        return result.asset
     }
 
     func patchAsset(id: String, patch: PatchBody) async throws -> ServerAsset {
@@ -461,6 +418,9 @@ struct LuminaClient: Sendable {
             method: "PATCH",
             body: data
         )
+        if let favorite = patch.setFavorite, (envelope.asset.favorite ?? false) != favorite {
+            throw ConnectionFailure("当前素材库服务不支持收藏，请更新服务端")
+        }
         return envelope.asset
     }
 
@@ -470,9 +430,9 @@ struct LuminaClient: Sendable {
         try validate(response: response, data: data)
     }
 
-    func recognize(assetID: String, batchID: String) async throws -> Recognition {
+    func recognize(assetID: String, batchID: String, video: Bool = false) async throws -> Recognition {
         try await request(path: "api/v1/assets/\(assetID)/agent-tag", method: "POST",
-                          body: JSONEncoder().encode(["batch_id": batchID]))
+                          body: JSONEncoder().encode(["batch_id": batchID]), timeout: video ? 1800 : nil)
     }
 
     func undoLast() async throws -> String? {
@@ -550,13 +510,16 @@ struct LuminaClient: Sendable {
         }
         if !queryItems.isEmpty {
             components.queryItems = queryItems
+            // Form-style query decoders treat an unescaped plus sign as a space.
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         }
         guard let url = components.url else {
             throw ClientError.invalidURL
         }
         let timeout: TimeInterval = switch path {
-        case "api/v1/upload", "api/v1/import", "api/v1/folders/delete", "api/v1/folders/rename": 600
+        case "api/v1/reindex", "api/v1/ingest", "api/v1/upload", "api/v1/import", "api/v1/folders/delete", "api/v1/folders/rename": 600
         case let route where route.hasSuffix("/migrate"): 600
+        case let route where route.hasSuffix("/file") || route.hasSuffix("/thumbnail"): 120
         case "api/v1/agent/models": 25
         case let route where route.hasSuffix("/agent-tag"): 400
         default: 15
@@ -575,9 +538,11 @@ struct LuminaClient: Sendable {
         path: String,
         queryItems: [URLQueryItem] = [],
         method: String,
-        body: Data? = nil
+        body: Data? = nil,
+        timeout: TimeInterval? = nil
     ) async throws -> T {
-        let req = try makeRequest(path: path, queryItems: queryItems, method: method, body: body)
+        var req = try makeRequest(path: path, queryItems: queryItems, method: method, body: body)
+        if let timeout { req.timeoutInterval = timeout }
         let (data, response) = try await Self.session.data(for: req)
         try validate(response: response, data: data)
         return try JSONDecoder().decode(T.self, from: data)

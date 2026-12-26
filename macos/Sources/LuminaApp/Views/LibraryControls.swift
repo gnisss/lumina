@@ -1,0 +1,298 @@
+import SwiftUI
+
+struct LibraryControls: View {
+    @Environment(AssetStore.self) private var store
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !store.isConnected || store.minRating > 0 || store.colorFilterHex != nil {
+                HStack(spacing: 12) {
+                    if !store.isConnected {
+                        Button(store.libraryRoot == nil && store.currentConnection == nil ? "演示 · 连接素材库" : "离线 · 重新连接") {
+                            store.settingsTab = .server
+                            store.showConnectionSheet = true
+                        }.foregroundStyle(.orange)
+                    }
+                    if let hex = store.colorFilterHex {
+                        Button { store.colorFilterHex = nil } label: {
+                            HStack(spacing: 4) {
+                                Circle().fill(ColorSwatch(hex: hex, ratio: 1).swiftUIColor).frame(width: 10, height: 10)
+                                Text(hex).monospacedDigit()
+                                Image(systemName: "xmark").imageScale(.small)
+                            }
+                        }.accessibilityLabel("移除颜色筛选 \(hex)")
+                    }
+                    if store.minRating > 0 {
+                        Button("\(store.minRating) 星以上 ×") { store.minRating = 0 }.accessibilityLabel("移除评分筛选")
+                    }
+                    Spacer(minLength: 0)
+                    if store.hasFilters && !store.filteredAssets.isEmpty {
+                        Button("清空筛选") { store.resetFilters() }
+                            .help("保留当前分类，清空搜索、评分和颜色条件")
+                    }
+                }
+                .buttonStyle(.borderless).font(.callout).lineLimit(1)
+                .padding(.horizontal, 14).padding(.bottom, 9)
+            }
+            if store.hasRunningTask {
+                ActivityProgress().padding(.horizontal, 16).padding(.bottom, 10)
+            } else if let event = store.notice {
+                HStack(spacing: 8) {
+                    Image(systemName: event.failures.isEmpty ? "info.circle" : "exclamationmark.triangle")
+                        .foregroundStyle(event.failures.isEmpty ? Color.secondary : Color.orange)
+                    Text(event.message).lineLimit(2).help(event.message)
+                    Spacer(minLength: 0)
+                    if !event.failures.isEmpty {
+                        Button("详情") { store.showActivity = true }
+                    } else if let id = event.assetID, store.asset(id) != nil {
+                        Button("查看素材") { store.reveal(id) }
+                    }
+                    Button { store.notice = nil } label: { Image(systemName: "xmark") }
+                        .accessibilityLabel("关闭操作结果")
+                }
+                .font(.callout).buttonStyle(.borderless)
+                .padding(.horizontal, 16).padding(.bottom, 10)
+                .task(id: event.id) {
+                    guard !event.keep, event.failures.isEmpty else { return }
+                    do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                    if store.notice?.id == event.id { store.notice = nil }
+                }
+            }
+        }
+    }
+}
+
+struct LibrarySearchField: View {
+    @Environment(AssetStore.self) private var store
+    @Binding var query: String
+    var inReview = false
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("搜索素材", text: $query)
+                .textFieldStyle(.plain)
+                .focused($focused)
+                .onChange(of: store.searchFocusRequest) { focused = (store.previewAssetID != nil) == inReview }
+                .onExitCommand { if query.isEmpty { focused = false } else { query = "" } }
+                .onSubmit {
+                    guard let first = store.filteredAssets.first else { return }
+                    focused = false
+                    store.selectAsset(first.id)
+                    store.previewAssetID = first.id
+                }
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }.accessibilityLabel("清空搜索")
+            } else if !focused {
+                Text("⌘F").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .buttonStyle(.plain).font(.system(size: 14))
+        .padding(.horizontal, 14).frame(height: 39)
+        .glassEffect(.regular, in: .capsule)
+        .overlay {
+            if focused {
+                Capsule().strokeBorder(Color.blue.opacity(0.5), lineWidth: 2)
+                    .allowsHitTesting(false)
+            }
+        }
+        .help("搜索名称、标签、描述和备注  ⌘F · 回车预览首项")
+    }
+}
+
+extension AssetStore {
+    var hasRunningTask: Bool { importProgress != nil || isTagging || isMigrating || isRefreshing }
+}
+
+private struct ActivityProgress: View {
+    @Environment(AssetStore.self) private var store
+    var body: some View {
+        VStack(spacing: 6) {
+            if let value = store.importProgress {
+                HStack {
+                    row(store.importProgressLabel ?? "准备导入", value)
+                    if store.remainingImports > 1 && !store.stopAfterCurrent {
+                        Button("停止") { store.stopRemainingImports() }
+                            .help("当前项完成后停止，保留已导入的素材")
+                    }
+                }
+            }
+            if let value = store.migrationProgress { row(store.migrationLabel ?? "正在迁移", value) }
+            if let value = store.taggingProgress { row(store.taggingMessage ?? "正在识别", value) }
+            if store.isRefreshing {
+                HStack { ProgressView().controlSize(.small); Text("正在刷新素材库"); Spacer() }
+            }
+        }.font(.callout).buttonStyle(.borderless)
+    }
+
+    private func row(_ label: String, _ value: Double) -> some View {
+        HStack(spacing: 8) {
+            Text(label).lineLimit(1).truncationMode(.middle).help(label)
+            Spacer(minLength: 0)
+            ProgressView(value: value).frame(width: 86).accessibilityLabel(label)
+            Text(value, format: .percent.precision(.fractionLength(0)))
+                .font(.caption.monospacedDigit()).frame(width: 38, alignment: .trailing)
+        }
+    }
+}
+
+struct ActivityPanel: View {
+    @Environment(AssetStore.self) private var store
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("任务与操作").font(.headline)
+                Spacer()
+                if !store.activity.isEmpty {
+                    Button("清空记录") { store.activity.removeAll(); store.notice = nil }
+                        .buttonStyle(.borderless).controlSize(.small)
+                }
+            }
+            if store.hasRunningTask { ActivityProgress() }
+            if !store.failedTagIDs.isEmpty && !store.isTagging {
+                Button("重试上次识别失败的 \(store.failedTagIDs.count) 项") {
+                    store.requestAgentTagging(ids: store.failedTagIDs)
+                }
+            }
+            if store.activity.isEmpty {
+                Text(store.hasRunningTask ? "任务完成后可在这里查看结果" : "当前素材库暂无操作记录")
+                    .foregroundStyle(.secondary).padding(.vertical, 8)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(store.activity) { event in
+                            Divider()
+                            HStack {
+                                Text(event.time, style: .time).font(.caption).foregroundStyle(.secondary)
+                                Spacer()
+                                if let id = event.assetID, store.asset(id) != nil {
+                                    Button("查看素材") { store.reveal(id) }.buttonStyle(.borderless)
+                                }
+                            }
+                            Text(event.message).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            if !event.failures.isEmpty {
+                                DisclosureGroup("失败明细（\(event.failures.count)）") {
+                                    ForEach(event.failures.indices, id: \.self) { index in
+                                        Text(event.failures[index]).font(.caption).textSelection(.enabled)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }.frame(maxHeight: 290)
+            }
+        }.padding(16).frame(width: 370)
+    }
+}
+
+struct NoteEditor: View {
+    @Environment(AssetStore.self) private var store
+    let asset: InspirationAsset
+    @State private var confirmOverwrite = false
+
+    var body: some View {
+        let id = asset.id
+        let text = store.drafts.text(id, saved: asset.notes)
+        let conflict = store.drafts.conflicted(id, saved: asset.notes)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("备注").font(.subheadline.weight(.semibold))
+                Spacer()
+                if text != asset.notes {
+                    Button("还原") { store.drafts.remove(id) }
+                        .help("放弃草稿，显示素材库里的备注")
+                    Button("保存备注") {
+                        if conflict { confirmOverwrite = true }
+                        else { store.updateNotes(text, for: id) }
+                    }
+                    .keyboardShortcut("s", modifiers: .command)
+                }
+            }.controlSize(.small)
+            TextEditor(text: Binding(get: { store.drafts.text(id, saved: asset.notes) },
+                                     set: { store.drafts.change(id, saved: asset.notes, text: $0) }))
+                .font(.callout).frame(minHeight: 40, maxHeight: 112)
+                .scrollContentBackground(.hidden).padding(6)
+                .background(.primary.opacity(0.07), in: .rect(cornerRadius: 11))
+                .overlay(alignment: .topLeading) {
+                    if text.isEmpty {
+                        Text("添加备注…").font(.callout).foregroundStyle(.secondary)
+                            .padding(.horizontal, 11).padding(.vertical, 7).allowsHitTesting(false)
+                    }
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 11).strokeBorder(.primary.opacity(0.06), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+                .accessibilityLabel("素材备注")
+            if text != asset.notes {
+                Text(conflict ? "库中备注有更新，保存前请核对。" : "草稿未保存 · 切换素材会保留，切库或退出会清除")
+                    .font(.caption).foregroundStyle(conflict ? Color.orange : Color.secondary)
+            }
+        }
+        .alert("覆盖素材库中更新的备注？", isPresented: $confirmOverwrite) {
+            Button("保留草稿", role: .cancel) {}
+            Button("覆盖备注", role: .destructive) { store.updateNotes(text, for: id) }
+        } message: { Text("库中的备注\n\(asset.notes)") }
+    }
+}
+
+struct SelectionInspector: View {
+    @Environment(AssetStore.self) private var store
+
+    var body: some View {
+        let selected = store.selectedAssets
+        let externalCount = selected.count { $0.externalPath?.isEmpty == false }
+        let videos = selected.count { $0.kind == .video }
+        let size = selected.reduce(UInt64(0)) { $0 + $1.fileSize }
+        let common = selected.dropFirst().reduce(Set(selected.first?.folders ?? [])) { $0.intersection($1.folders) }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("已选择 \(selected.count) 项").font(.system(size: 14, weight: .semibold))
+                    Text("\(selected.count - videos) 张图片 · \(videos) 个视频")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Divider()
+                VStack(spacing: 10) {
+                    property("合计大小", size == 0 ? "未知" : ByteCountFormatter.string(fromByteCount: Int64(clamping: size), countStyle: .file))
+                    property("库内素材", "\(selected.count - externalCount) 项")
+                    property("外部引用", "\(externalCount) 项")
+                    property("共同分类", common.isEmpty ? "无" : common.sorted().joined(separator: "、"))
+                }
+                Divider()
+                Text("所选素材").font(.subheadline.weight(.semibold))
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(selected.prefix(12)) { asset in
+                        Button { store.selectAsset(asset.id) } label: {
+                            HStack(spacing: 10) {
+                                AssetThumbnailView(asset: asset)
+                                    .frame(width: 36, height: 36)
+                                    .background(.primary.opacity(0.05))
+                                    .clipShape(.rect(cornerRadius: 3))
+                                    .accessibilityHidden(true)
+                                Text(asset.filename).font(.callout).lineLimit(1).truncationMode(.middle)
+                                Spacer(minLength: 0)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .help("单独查看「\(asset.filename)」").buttonStyle(.plain)
+                    }
+                }
+                if selected.count > 12 { Text("另有 \(selected.count - 12) 项").foregroundStyle(.secondary) }
+            }.padding(16)
+        }
+    }
+
+    private func property(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title).foregroundStyle(.secondary).fixedSize()
+            Spacer(minLength: 8)
+            Text(value).multilineTextAlignment(.trailing)
+        }
+        .font(.callout)
+    }
+}

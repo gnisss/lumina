@@ -68,7 +68,12 @@ impl LuminaEngine {
         let storage = lock(&self.lib).storage.clone();
         let mut pending = storage.prepare_file(path).map_err(storage_err)?;
         lumina_media::enrich(&storage, &mut pending.meta, &pending.path);
-        let meta = pending.commit(&lock(&self.lib)).map_err(storage_err)?;
+        if !lumina_media::valid_image_dimensions(&pending.meta) {
+            return Err(LuminaError::InvalidInput {
+                msg: "图片内容无法解码".into(),
+            });
+        }
+        let meta = pending.commit(&mut lock(&self.lib)).map_err(storage_err)?;
         serde_json::to_string(&meta).map_err(ser_err)
     }
 
@@ -112,13 +117,16 @@ impl LuminaEngine {
 
     pub fn search_json(&self, filter_json: String) -> Result<String, LuminaError> {
         let filter: SearchFilter = serde_json::from_str(&filter_json).map_err(ser_err)?;
-        let lib = lock(&self.lib);
+        let mut lib = lock(&self.lib);
+        lib.refresh_if_changed().map_err(storage_err)?;
         let results = lib.search(&filter).map_err(storage_err)?;
+        drop(lib);
         serde_json::to_string(&results).map_err(ser_err)
     }
 
     pub fn stats_json(&self) -> Result<String, LuminaError> {
-        let lib = lock(&self.lib);
+        let mut lib = lock(&self.lib);
+        lib.refresh_if_changed().map_err(storage_err)?;
         let total = lib.index.count().map_err(storage_err)?;
         let folders = lib.list_folders().map_err(storage_err)?;
         let tags = lib.index.tag_counts().map_err(storage_err)?;
@@ -139,30 +147,20 @@ impl LuminaEngine {
     pub fn propose_tags_json(&self, asset_id: String) -> Result<String, LuminaError> {
         validate_asset_id(&asset_id)
             .map_err(|e| LuminaError::InvalidInput { msg: e.to_string() })?;
-        let (thumb_path, context) = {
+        let (asset, storage, context) = {
             let lib = lock(&self.lib);
-            (
-                lib.storage.thumbnail_path(&asset_id),
-                TagContext::for_asset(&lib, &asset_id, TagMode::Suggest).map_err(storage_err)?,
-            )
+            let asset = lib.get(&asset_id).map_err(storage_err)?;
+            let context =
+                TagContext::from_asset(&lib, &asset, TagMode::Suggest).map_err(storage_err)?;
+            (asset, lib.storage.clone(), context)
         };
-        if !thumb_path.exists() {
-            return Err(LuminaError::Storage {
-                msg: format!("thumbnail not found for asset {asset_id}"),
-            });
-        }
         let cfg = AgentConfig::from_env();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| LuminaError::Agent { msg: e.to_string() })?;
         let proposal = rt
-            .block_on(propose_tags_for_asset(
-                &cfg,
-                &asset_id,
-                &thumb_path,
-                &context,
-            ))
+            .block_on(propose_tags_for_asset(&cfg, &asset, &storage, &context))
             .map_err(|e| LuminaError::Agent {
                 msg: format!("{e:#}"),
             })?;
@@ -183,5 +181,62 @@ impl LuminaEngine {
 
     pub fn can_undo(&self) -> bool {
         lock(&self.lib).can_undo()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn two_engines_share_imports_without_duplicating_files() {
+        let root = std::env::temp_dir().join(format!("lumina-ffi-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let open = |cache: &str| {
+            LuminaEngine::open_with_cache(
+                root.join("lib").to_string_lossy().into_owned(),
+                root.join(cache).to_string_lossy().into_owned(),
+            )
+            .unwrap()
+        };
+        let a = open("a");
+        let b = open("b");
+        let source = root.join("sample.bmp");
+        // A single 24-bit pixel with a padded scanline.
+        let mut bmp = [0u8; 58];
+        bmp[..2].copy_from_slice(b"BM");
+        for (offset, value) in [
+            (2, 58),
+            (10, 54),
+            (14, 40),
+            (18, 1),
+            (22, 1),
+            (26, 1),
+            (28, 24),
+            (54, 255),
+        ] {
+            bmp[offset] = value;
+        }
+        fs::write(&source, bmp).unwrap();
+        let import = |engine: &LuminaEngine| {
+            let json = engine
+                .import_file(source.to_string_lossy().into_owned())
+                .unwrap();
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let id = import(&a);
+        let search = b.search_json("{}".into()).unwrap();
+        assert!(search.contains(&id));
+        assert_eq!(id, import(&b));
+        assert_eq!(fs::read_dir(root.join("lib/assets")).unwrap().count(), 1);
+        b.delete_asset(id).unwrap();
+        let stats = serde_json::from_str::<serde_json::Value>(&a.stats_json().unwrap()).unwrap();
+        assert_eq!(stats["total_assets"], 0);
+        assert!(source.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 }

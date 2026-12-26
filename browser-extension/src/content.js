@@ -7,6 +7,10 @@
   const DROPZONE_ID = "lumina-liquid-dropzone";
   const TOAST_ID = "lumina-clip-toast";
   let draggedElement = null;
+  let routeStart = 0;
+  chrome.runtime.onMessage.addListener(message => {
+    if (message.type === "LUMINA_ROUTE_CHANGED") routeStart = performance.now();
+  });
 
   function ensureDropzone() {
     let el = document.getElementById(DROPZONE_ID);
@@ -248,6 +252,10 @@
 
   async function scanPageImages() {
     const adapters = window.__LuminaAdapters;
+    if (!routeStart && document.readyState === "complete") {
+      const board = adapters.completePinterestBoard?.(document.baseURI);
+      if (board) return board;
+    }
     await preparePageForScan();
     const page = adapters.pageContext();
     const pinterestItems = await adapters.collectPinterestPageItems?.(document.baseURI);
@@ -279,35 +287,30 @@
     }
     const items = [];
     const seen = new Set();
-    const media = adapters.collectPageMedia(document.baseURI);
+    const excluded = new Set();
+    const media = adapters.collectPageMedia(document.baseURI, excluded);
     for (const { element, candidates } of media) {
       const primary = candidates[0];
       if (!primary || seen.has(primary)) continue;
-      seen.add(primary);
+      candidates.forEach(url => seen.add(url));
       items.push({
         media_url: primary,
         candidate_urls: candidates,
         ...adapters.extractContextForElement(element, page),
       });
     }
-    // Some players never expose the final file through a DOM media element.
-    // Collect URLs embedded in metadata and inline JSON as a second source.
-    for (const url of adapters.extractEmbeddedMediaUrls(document, document.baseURI)) {
-      const candidates = globalThis.__LuminaMedia.cleanCandidateUrls(
-        globalThis.__LuminaMedia.mergeCandidateLists(
-          globalThis.__LuminaMedia.getHighResCandidates(url, document.baseURI),
-          [url],
-        ),
-        document.baseURI,
-      ).slice(0, 10);
+    const resources = page.site === "Pinterest" ? [] :
+      adapters.resourceMedia(performance.getEntriesByType("resource"), routeStart);
+    for (const url of [...adapters.extractEmbeddedMediaUrls(document, document.baseURI), ...resources]) {
+      if (seen.has(url) || excluded.has(url) || adapters.decoration(url)) continue;
+      const resolver = globalThis.__LuminaMedia;
+      const candidates = resolver.cleanCandidateUrls(
+        resolver.mergeCandidateLists(resolver.getHighResCandidates(url, document.baseURI), [url]), document.baseURI,
+      ).filter(value => !excluded.has(value)).slice(0, 10);
       const primary = candidates[0];
       if (!primary || seen.has(primary)) continue;
-      seen.add(primary);
-      items.push({
-        media_url: primary,
-        candidate_urls: candidates,
-        ...page,
-      });
+      candidates.forEach(value => seen.add(value));
+      items.push({ media_url: primary, candidate_urls: candidates, ...page });
     }
     return items;
   }

@@ -56,10 +56,6 @@ impl PendingImport {
         lib: Option<&crate::LuminaLibrary>,
         clip_folder: Option<&str>,
     ) -> Result<(AssetMetadata, PathBuf)> {
-        let _writer = self
-            .storage
-            .lock_writes()
-            .context("failed to acquire import write lock")?;
         if self.meta.id != self.id || self.storage.original_path(&self.meta) != self.path {
             bail!("import identity changed during processing");
         }
@@ -85,7 +81,6 @@ impl PendingImport {
                     self.storage.write_metadata(&self.meta)
                 })
                 .context("failed to update index during import")?;
-            lib.update_duplicate_hash(&self.meta);
         } else {
             self.storage
                 .write_metadata(&self.meta)
@@ -95,17 +90,49 @@ impl PendingImport {
         Ok((self.meta.clone(), self.path.clone()))
     }
 
-    pub fn commit(self, lib: &crate::LuminaLibrary) -> Result<AssetMetadata> {
-        Ok(self.publish(Some(lib), None)?.0)
+    /// All user-facing imports share one check + publish critical section.
+    /// Returns the asset and whether this request actually published it.
+    pub fn commit_unique(
+        mut self,
+        lib: &mut crate::LuminaLibrary,
+        clip: bool,
+        folder: Option<&str>,
+    ) -> Result<(AssetMetadata, bool)> {
+        if self.meta.content_hash.is_empty() {
+            self.refresh_content_hash()?;
+        }
+        let _writer = self.storage.lock_writes()?;
+        lib.refresh_locked(true)?;
+        if let Some(existing) = lib.find_duplicate_for_import(&self.meta)? {
+            return Ok((existing, false));
+        }
+        if clip {
+            self.meta.folders.clear();
+        } else if let Some(name) = folder {
+            self.meta.folders = vec![name.to_owned()];
+        }
+        let published = self.publish(Some(lib), if clip { folder } else { None })?.0;
+        Ok((published, true))
     }
 
+    pub fn commit(self, lib: &mut crate::LuminaLibrary) -> Result<AssetMetadata> {
+        Ok(self.commit_unique(lib, false, None)?.0)
+    }
+
+    #[cfg(test)]
     pub fn commit_clip(
-        mut self,
-        lib: &crate::LuminaLibrary,
+        self,
+        lib: &mut crate::LuminaLibrary,
         folder: Option<&str>,
     ) -> Result<AssetMetadata> {
-        self.meta.folders.clear();
-        Ok(self.publish(Some(lib), folder)?.0)
+        Ok(self.commit_unique(lib, true, folder)?.0)
+    }
+
+    fn finish_write(mut self) -> Result<Self> {
+        self.meta.added_at = Utc::now();
+        self.meta.modified_at = self.meta.added_at;
+        self.refresh_content_hash()?;
+        Ok(self)
     }
 
     /// Recomputes the byte hash after callers have streamed data into `path`.
@@ -118,10 +145,11 @@ impl PendingImport {
 
 impl Drop for PendingImport {
     fn drop(&mut self) {
-        if !self.published
-            && let Err(e) = self.storage.delete_asset(&self.id)
-        {
-            eprintln!("lumina: failed to discard import {}: {e:#}", self.id);
+        if !self.published {
+            // Staged directories have never been visible. Do not append an
+            // unlocked delete record for a rejected candidate.
+            let _ = fs::remove_dir_all(self.storage.asset_dir(&self.id));
+            self.storage.clear_previews(&self.id);
         }
     }
 }
@@ -149,28 +177,25 @@ pub fn atomic_write(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     drop(file); // SMB shares can refuse rename while a writer is still open.
     let result = written.and_then(|_| match fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
-        Err(rename_error)
-            if rename_error.kind() == std::io::ErrorKind::Unsupported
-                || rename_error.raw_os_error() == Some(45) =>
+        Err(e)
+            if (e.kind() == std::io::ErrorKind::Unsupported || e.raw_os_error() == Some(45))
+                && path.is_file() =>
         {
-            // Some SMB servers reject rename(2) even for files in the same
-            // directory. Preserve the safe local path first, then fall back to
-            // a closed-file copy so uploads and metadata writes still work.
-            // SMB commonly rejects replacing an existing destination. Remove
-            // the old metadata file, then perform a same-directory rename.
-            // If that server also rejects rename, copy the closed file as a
-            // final fallback.
-            let _ = fs::remove_file(path);
-            match fs::rename(&tmp, path) {
-                Ok(()) => Ok(()),
-                Err(_) => fs::copy(&tmp, path).map(|_| ()),
+            // Some shares accept rename only to an absent destination. Keep the
+            // previous version until the replacement has been installed.
+            let backup = path.with_file_name(format!(".{}.previous", Ulid::new()));
+            fs::rename(path, &backup)?;
+            if let Err(err) = fs::rename(&tmp, path) {
+                fs::rename(&backup, path)?;
+                return Err(err);
             }
+            let _ = fs::remove_file(backup);
+            Ok(())
         }
         Err(error) => Err(error),
     });
-    let cleanup = fs::remove_file(&tmp);
     if result.is_err() {
-        let _ = cleanup;
+        let _ = fs::remove_file(&tmp);
     }
     result.with_context(|| format!("failed to replace {}", path.display()))
 }
@@ -188,18 +213,8 @@ impl LibraryStorage {
             .truncate(false)
             .write(true)
             .open(root.join(".lumina/library.lock"))?;
-        match file.lock() {
-            Ok(()) => {}
-            Err(error)
-                if error.kind() == std::io::ErrorKind::Unsupported
-                    || error.raw_os_error() == Some(45) =>
-            {
-                // A few SMB servers expose the lock file but do not implement
-                // byte-range locks. The caller still owns the file handle, and
-                // the server process is single-writer in this configuration.
-            }
-            Err(error) => return Err(error.into()),
-        }
+        file.lock()
+            .context("无法取得素材库写锁，请检查 SMB 文件锁支持")?;
         Ok(file)
     }
 
@@ -274,39 +289,24 @@ impl LibraryStorage {
 
     /// Returns a low-cost source fingerprint without enumerating the NAS.
     pub fn source_signature(&self) -> Result<LibrarySourceSignature> {
-        let assets = self.assets_root();
-        let assets_meta = fs::metadata(&assets)?;
-        let assets_modified_ns = assets_meta
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |duration| duration.as_nanos());
-        let assets_size = assets_meta.len();
-
-        let (changes_modified_ns, changes_size) = match fs::metadata(self.changes_path()) {
-            Ok(meta) => (
-                meta.modified()
-                    .ok()
-                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |duration| duration.as_nanos()),
-                meta.len(),
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (0, 0),
-            Err(error) => return Err(error.into()),
-        };
-
-        let (folders_modified_ns, folders_size) = match fs::metadata(self.folders_path()) {
-            Ok(meta) => (
-                meta.modified()
-                    .ok()
-                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |duration| duration.as_nanos()),
-                meta.len(),
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (0, 0),
-            Err(error) => return Err(error.into()),
-        };
-
+        fn stamp(meta: fs::Metadata) -> (u128, u64) {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |duration| duration.as_nanos());
+            (modified, meta.len())
+        }
+        fn optional_stamp(path: PathBuf) -> std::io::Result<(u128, u64)> {
+            match fs::metadata(path) {
+                Ok(meta) => Ok(stamp(meta)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((0, 0)),
+                Err(error) => Err(error),
+            }
+        }
+        let (assets_modified_ns, assets_size) = stamp(fs::metadata(self.assets_root())?);
+        let (changes_modified_ns, changes_size) = optional_stamp(self.changes_path())?;
+        let (folders_modified_ns, folders_size) = optional_stamp(self.folders_path())?;
         Ok(LibrarySourceSignature {
             assets_modified_ns,
             assets_size,
@@ -370,7 +370,8 @@ impl LibraryStorage {
                 });
             }
         }
-        Ok((next, changes, complete))
+        let valid = complete && next - offset == 28 * changes.len() as u64;
+        Ok((next, changes, valid))
     }
 
     fn append_change(&self, operation: char, id: &str) -> Result<()> {
@@ -385,7 +386,11 @@ impl LibraryStorage {
             .write(true)
             .open(path)?;
         file.seek(SeekFrom::End(0))?;
-        writeln!(file, "{operation}{id}")?;
+        let start = file.stream_position()?;
+        if let Err(error) = file.write_all(format!("{operation}{id}\n").as_bytes()) {
+            file.set_len(start)?;
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -414,10 +419,25 @@ impl LibraryStorage {
             .unwrap_or_else(|| self.asset_dir(&meta.id).join(&meta.filename))
     }
 
+    /// An absolute path on a second Mac can point to unrelated content.
+    pub fn verified_original(&self, meta: &AssetMetadata) -> Result<PathBuf> {
+        let path = self.original_path(meta);
+        if meta.external_path.is_some()
+            && (meta.content_hash.is_empty()
+                || fs::metadata(&path)?.len() != meta.file_size
+                || sha256_file(&path)? != meta.content_hash)
+        {
+            bail!("外部原件已变化，请在来源设备核对");
+        }
+        Ok(path)
+    }
+
     /// Imports an external file by copying it into `<library>/assets/<ULID>/`
     /// alongside a human-readable `metadata.json`.
     pub fn import_file(&self, source_path: &Path) -> Result<(AssetMetadata, PathBuf)> {
-        self.prepare_file(source_path)?.publish(None, None)
+        let pending = self.prepare_file(source_path)?;
+        let _writer = self.lock_writes()?;
+        pending.publish(None, None)
     }
 
     pub fn prepare_file(&self, source_path: &Path) -> Result<PendingImport> {
@@ -426,27 +446,25 @@ impl LibraryStorage {
             .and_then(|n| n.to_str())
             .context("invalid source filename")?
             .to_string();
-        self.import_with(&filename, |dest| {
-            // `fs::copy` can use the macOS copyfile path, which a number of
-            // SMB servers reject with `EPERM` even though ordinary reads and
-            // writes are allowed. Open the destination once and copy bytes
-            // through a regular file handle, matching the HTTP upload path.
-            let mut source = fs::File::open(source_path)
-                .with_context(|| format!("failed to open source file {}", source_path.display()))?;
-            let mut destination = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(dest)
-                .with_context(|| format!("failed to create destination {}", dest.display()))?;
-            std::io::copy(&mut source, &mut destination).with_context(|| {
-                format!(
-                    "failed to copy {} to {}",
-                    source_path.display(),
-                    dest.display()
-                )
-            })?;
-            Ok(())
-        })
+        self.prepare_named_file(source_path, &filename)
+    }
+
+    pub fn prepare_named_file(&self, source_path: &Path, filename: &str) -> Result<PendingImport> {
+        let pending = self.allocate(filename, None)?;
+        // Copy through regular handles: some SMB servers reject macOS copyfile.
+        let mut source = fs::File::open(source_path)
+            .with_context(|| format!("failed to open source file {}", source_path.display()))?;
+        let mut destination = fs::File::create_new(&pending.path)
+            .with_context(|| format!("failed to create {}", pending.path.display()))?;
+        std::io::copy(&mut source, &mut destination).with_context(|| {
+            format!(
+                "failed to copy {} to {}",
+                source_path.display(),
+                pending.path.display()
+            )
+        })?;
+        drop(destination);
+        pending.finish_write()
     }
 
     /// Imports in-memory bytes (e.g. downloaded by the HTTP ingest endpoint) under
@@ -456,55 +474,74 @@ impl LibraryStorage {
         preferred_filename: &str,
         bytes: &[u8],
     ) -> Result<(AssetMetadata, PathBuf)> {
-        self.prepare_bytes(preferred_filename, bytes)?
-            .publish(None, None)
+        let pending = self.prepare_bytes(preferred_filename, bytes)?;
+        let _writer = self.lock_writes()?;
+        pending.publish(None, None)
     }
 
     pub fn prepare_bytes(&self, preferred_filename: &str, bytes: &[u8]) -> Result<PendingImport> {
-        self.import_with(preferred_filename, |dest| {
-            atomic_write(dest, bytes, false)
-                .with_context(|| format!("failed to write {}", dest.display()))
-        })
+        let pending = self.allocate(preferred_filename, None)?;
+        atomic_write(&pending.path, bytes, false)
+            .with_context(|| format!("failed to write {}", pending.path.display()))?;
+        pending.finish_write()
     }
 
-    /// Allocates an unpublished asset and creates its original file once.
-    /// Streaming callers use this to avoid reopening an SMB file with truncate
-    /// or append semantics, both of which vary across NAS implementations.
+    /// Streaming uploads reopen the empty file without truncate or append on SMB.
     pub fn prepare_empty(&self, preferred_filename: &str) -> Result<PendingImport> {
+        let pending = self.allocate(preferred_filename, None)?;
+        fs::File::create_new(&pending.path)
+            .with_context(|| format!("failed to create {}", pending.path.display()))?;
+        Ok(pending)
+    }
+
+    /// An external original stays at its current location even if this asset is deleted.
+    pub fn prepare_external_file(&self, source_path: &Path) -> Result<PendingImport> {
+        let source = source_path
+            .canonicalize()
+            .with_context(|| format!("failed to resolve {}", source_path.display()))?;
+        let filename = source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("invalid source filename")?;
+        let pending = self.allocate(filename, Some(&source))?;
+        pending.finish_write()
+    }
+
+    /// Establish ownership immediately after mkdir. PendingImport::drop handles
+    /// write, hash and decode failures without ever deleting an external file.
+    fn allocate(&self, name: &str, external: Option<&Path>) -> Result<PendingImport> {
         let id = Ulid::new().to_string();
-        let filename = sanitize_filename(preferred_filename);
+        let filename = sanitize_filename(name);
         let ext = Path::new(&filename)
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_lowercase();
-        let kind = classify_extension(&ext);
         let dir = self.asset_dir(&id);
         fs::create_dir(&dir)?;
-        let dest = dir.join(&filename);
-        let result = (|| -> Result<AssetMetadata> {
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&dest)
-                .with_context(|| format!("failed to create {}", dest.display()))?;
-            let now = Utc::now();
-            Ok(AssetMetadata {
+        let now = Utc::now();
+        Ok(PendingImport {
+            storage: self.clone(),
+            path: external.map_or_else(|| dir.join(&filename), Path::to_owned),
+            published: false,
+            meta: AssetMetadata {
                 id: id.clone(),
-                filename: filename.clone(),
+                filename,
+                kind: classify_extension(&ext),
                 ext,
-                kind,
                 width: 0,
                 height: 0,
                 file_size: 0,
                 content_hash: String::new(),
                 visual_hash: String::new(),
-                external_path: None,
+                external_owner: None,
+                external_path: external.map(|p| p.to_string_lossy().into_owned()),
                 duration_ms: None,
                 fps: None,
                 tags: Vec::new(),
                 folders: Vec::new(),
                 rating: 0,
+                favorite: false,
                 notes: String::new(),
                 source_url: None,
                 page_url: None,
@@ -513,160 +550,20 @@ impl LibraryStorage {
                 colors: Vec::new(),
                 added_at: now,
                 modified_at: now,
-            })
-        })();
-        match result {
-            Ok(meta) => Ok(PendingImport {
-                storage: self.clone(),
-                id,
-                meta,
-                path: dest,
-                published: false,
-            }),
-            Err(err) => {
-                let _ = fs::remove_dir_all(&dir);
-                Err(err)
-            }
-        }
-    }
-
-    fn import_with(
-        &self,
-        preferred_filename: &str,
-        write: impl FnOnce(&Path) -> Result<()>,
-    ) -> Result<PendingImport> {
-        let id = Ulid::new().to_string();
-        let filename = sanitize_filename(preferred_filename);
-        let ext = Path::new(&filename)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        let kind = classify_extension(&ext);
-
-        let dir = self.asset_dir(&id);
-        fs::create_dir(&dir)?;
-        let dest = dir.join(&filename);
-
-        let result = (|| -> Result<AssetMetadata> {
-            write(&dest)?;
-            let file_size = fs::metadata(&dest)?.len();
-            let now = Utc::now();
-            let meta = AssetMetadata {
-                id: id.clone(),
-                filename: filename.clone(),
-                ext,
-                kind,
-                width: 0,
-                height: 0,
-                file_size,
-                content_hash: sha256_file(&dest)?,
-                visual_hash: String::new(),
-                external_path: None,
-                duration_ms: None,
-                fps: None,
-                tags: Vec::new(),
-                folders: Vec::new(),
-                rating: 0,
-                notes: String::new(),
-                source_url: None,
-                page_url: None,
-                ocr_text: String::new(),
-                ai_caption: String::new(),
-                colors: Vec::new(),
-                added_at: now,
-                modified_at: now,
-            };
-            Ok(meta)
-        })();
-
-        match result {
-            Ok(meta) => Ok(PendingImport {
-                storage: self.clone(),
-                id,
-                meta,
-                path: dest,
-                published: false,
-            }),
-            Err(err) => {
-                // Never leave half-imported, metadata-less folders behind.
-                let _ = fs::remove_dir_all(&dir);
-                Err(err)
-            }
-        }
-    }
-
-    /// Creates a metadata-only import that keeps the original file at its current
-    /// location. The file is never removed when the library asset is deleted.
-    pub fn prepare_external_file(&self, source_path: &Path) -> Result<PendingImport> {
-        let source_path = source_path
-            .canonicalize()
-            .with_context(|| format!("failed to resolve {}", source_path.display()))?;
-        let filename = source_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .context("invalid source filename")?
-            .to_string();
-        let id = Ulid::new().to_string();
-        let filename = sanitize_filename(&filename);
-        let ext = Path::new(&filename)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        let kind = classify_extension(&ext);
-        let dir = self.asset_dir(&id);
-        fs::create_dir(&dir)?;
-        let now = Utc::now();
-        let result = (|| -> Result<AssetMetadata> {
-            let file_size = fs::metadata(&source_path)?.len();
-            Ok(AssetMetadata {
-                id: id.clone(),
-                filename,
-                ext,
-                kind,
-                width: 0,
-                height: 0,
-                file_size,
-                content_hash: sha256_file(&source_path)?,
-                visual_hash: String::new(),
-                external_path: Some(source_path.to_string_lossy().into_owned()),
-                duration_ms: None,
-                fps: None,
-                tags: Vec::new(),
-                folders: Vec::new(),
-                rating: 0,
-                notes: String::new(),
-                source_url: None,
-                page_url: None,
-                ocr_text: String::new(),
-                ai_caption: String::new(),
-                colors: Vec::new(),
-                added_at: now,
-                modified_at: now,
-            })
-        })();
-        match result {
-            Ok(meta) => Ok(PendingImport {
-                storage: self.clone(),
-                id,
-                path: source_path,
-                meta,
-                published: false,
-            }),
-            Err(err) => {
-                let _ = fs::remove_dir_all(&dir);
-                Err(err)
-            }
-        }
+            },
+            id,
+        })
     }
 
     /// Atomically persists metadata (write to temp file, then rename).
     pub fn write_metadata(&self, meta: &AssetMetadata) -> Result<()> {
         validate_asset_id(&meta.id)?;
         let path = self.metadata_path(&meta.id);
-        atomic_write(&path, &serde_json::to_vec_pretty(meta)?, false)?;
-        self.append_change('u', &meta.id)
+        // The log is a write-ahead invalidation. Readers hold this same library
+        // lock while resolving the final state, including interrupted operations.
+        let bytes = serde_json::to_vec_pretty(meta)?;
+        self.append_change('u', &meta.id)?;
+        atomic_write(&path, &bytes, false)
     }
 
     pub fn read_metadata(&self, id: &str) -> Result<AssetMetadata> {
@@ -690,14 +587,33 @@ impl LibraryStorage {
     pub fn delete_asset(&self, id: &str) -> Result<()> {
         validate_asset_id(id)?;
         let dir = self.asset_dir(id);
-        if dir.exists() {
-            fs::remove_dir_all(&dir)
-                .with_context(|| format!("failed to delete {}", dir.display()))?;
+        let retired = self
+            .root
+            .join(".lumina")
+            .join(format!("deleted-{id}-{}", Ulid::new()));
+        // No destructive operation until the notification is on disk. A single
+        // rename commits the removal. Cleanup failures cannot partially delete
+        // an active asset or cause its index row to be restored.
+        self.append_change('d', id)?;
+        if dir.try_exists()? {
+            if let Err(e) = fs::rename(&dir, &retired) {
+                self.append_change('u', id)?;
+                return Err(e.into());
+            }
+            if let Err(e) = fs::remove_dir_all(retired) {
+                eprintln!("清理已移除素材失败 {id}: {e}");
+            }
+        }
+        self.clear_previews(id);
+        Ok(())
+    }
+
+    pub fn clear_previews(&self, id: &str) {
+        if validate_asset_id(id).is_err() {
+            return;
         }
         let _ = fs::remove_file(self.thumbnail_path(id));
         let _ = fs::remove_file(self.sprite_path(id));
-        self.append_change('d', id)?;
-        Ok(())
     }
 
     /// Scans all `<ULID>/metadata.json` files on disk so the SQLite index can be rebuilt anytime.
@@ -825,6 +741,28 @@ mod tests {
         .unwrap();
         assert!(storage.read_metadata(&id).is_err());
         assert!(storage.scan_all_metadata().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn abandoned_imports_clean_only_their_staging_directories() {
+        let root = std::env::temp_dir().join(format!("lumina-test-{}", Ulid::new()));
+        let storage = LibraryStorage::open(&root).unwrap();
+        let source = root.join("source.png");
+        assert!(storage.prepare_file(&source).is_err());
+        fs::write(&source, b"test").unwrap();
+        let hash = sha256_file(&source).unwrap();
+        for staged in [
+            storage.prepare_file(&source).unwrap(),
+            storage.prepare_bytes("file.png", b"test").unwrap(),
+            storage.prepare_external_file(&source).unwrap(),
+        ] {
+            assert_eq!(staged.meta.content_hash, hash);
+            assert_eq!(staged.meta.file_size, 4);
+        }
+        drop(storage.prepare_empty("empty.png").unwrap());
+        assert_eq!(fs::read_dir(storage.assets_root()).unwrap().count(), 0);
+        assert_eq!(fs::read(&source).unwrap(), b"test");
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -64,8 +64,11 @@ impl LibraryIndex {
                 search_text TEXT NOT NULL,
                 metadata_json TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_assets_added_at ON assets(added_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_assets_order ON assets(added_at DESC, id DESC);
+            DROP INDEX IF EXISTS idx_assets_added_at;
             CREATE INDEX IF NOT EXISTS idx_assets_kind ON assets(kind);
+            CREATE INDEX IF NOT EXISTS idx_assets_hash ON assets(json_extract(metadata_json,'$.content_hash'));
+            CREATE INDEX IF NOT EXISTS idx_assets_width ON assets(kind,json_extract(metadata_json,'$.width'));
 
             CREATE TABLE IF NOT EXISTS asset_tags (
                 asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
@@ -149,6 +152,53 @@ impl LibraryIndex {
         Ok(())
     }
 
+    pub fn indexed_asset(&self, id: &str) -> Result<Option<AssetMetadata>> {
+        use rusqlite::OptionalExtension;
+        let text = self
+            .conn
+            .prepare_cached("SELECT metadata_json FROM assets WHERE id=?1")?
+            .query_row([id], |r| r.get::<_, String>(0))
+            .optional()?;
+        Ok(text.map(|s| serde_json::from_str(&s)).transpose()?)
+    }
+
+    pub(crate) fn hash_matches(&self, hash: &str) -> Result<Vec<AssetMetadata>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT metadata_json FROM assets WHERE json_extract(metadata_json,'$.content_hash') IN (?1, '')")?;
+        stmt.query_map([hash], |r| r.get::<_, String>(0))?
+            .map(|v| Ok(serde_json::from_str(&v?)?))
+            .collect()
+    }
+
+    pub(crate) fn visual_matches(&self, candidate: &AssetMetadata) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, json_extract(metadata_json,'$.visual_hash') FROM assets WHERE kind=?1
+             AND json_extract(metadata_json,'$.width') BETWEEN ?2 AND ?3
+             AND json_extract(metadata_json,'$.height') BETWEEN ?4 AND ?5",
+        )?;
+        let (w, h) = (candidate.width, candidate.height);
+        let hash = u64::from_str_radix(&candidate.visual_hash, 16)?;
+        let mut ids = Vec::new();
+        for row in stmt.query_map(
+            params![
+                candidate.kind.as_str(),
+                w - w / 20,
+                w.saturating_add(w / 20),
+                h - h / 20,
+                h.saturating_add(h / 20)
+            ],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )? {
+            let (id, value) = row?;
+            if let Ok(other) = u64::from_str_radix(&value, 16)
+                && (other ^ hash).count_ones() <= 4
+            {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
     pub fn count(&self) -> Result<usize> {
         let n: i64 = self
             .conn
@@ -218,35 +268,29 @@ impl LibraryIndex {
         if filter.untagged {
             clauses.push("tag_count = 0".into());
         }
-        if let Some(folder) = filter
-            .folder
-            .as_deref()
-            .map(str::trim)
-            .filter(|f| !f.is_empty())
-        {
-            clauses.push("EXISTS (SELECT 1 FROM asset_folders f WHERE f.asset_id = assets.id AND f.folder = ?)".into());
-            args.push(folder.to_string().into());
-        }
-        for tag in filter
-            .include_tags
-            .iter()
-            .map(|t| t.trim())
-            .filter(|t| !t.is_empty())
-        {
-            clauses.push(
-                "EXISTS (SELECT 1 FROM asset_tags t WHERE t.asset_id = assets.id AND t.tag = ?)"
-                    .into(),
-            );
-            args.push(tag.to_string().into());
-        }
-        for tag in filter
-            .exclude_tags
-            .iter()
-            .map(|t| t.trim())
-            .filter(|t| !t.is_empty())
-        {
-            clauses.push("NOT EXISTS (SELECT 1 FROM asset_tags t WHERE t.asset_id = assets.id AND t.tag = ?)".into());
-            args.push(tag.to_string().into());
+        // Drive sparse queries from the matching IDs. For broad matches keep
+        // the ordered scan so LIMIT can stop before materializing a large list.
+        for (table, key, values, exclude) in [
+            ("asset_folders", "folder", filter.folder.as_slice(), false),
+            ("asset_tags", "tag", filter.include_tags.as_slice(), false),
+            ("asset_tags", "tag", filter.exclude_tags.as_slice(), true),
+        ] {
+            for value in values.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                let sparse = !exclude
+                    && !self
+                        .conn
+                        .prepare_cached(&format!(
+                            "SELECT EXISTS(SELECT 1 FROM {table} WHERE {key}=? LIMIT 1 OFFSET ?2)"
+                        ))?
+                        .query_row(params![value, DEFAULT_LIMIT], |r| r.get::<_, bool>(0))?;
+                clauses.push(if sparse {
+                    format!("id IN (SELECT asset_id FROM {table} WHERE {key}=?)")
+                } else {
+                    let op = if exclude { "NOT EXISTS" } else { "EXISTS" };
+                    format!("{op} (SELECT 1 FROM {table} WHERE asset_id=assets.id AND {key}=?)")
+                });
+                args.push(value.to_owned().into());
+            }
         }
         if let Some(q) = &filter.query {
             for term in q.to_lowercase().split_whitespace() {
@@ -286,7 +330,7 @@ impl LibraryIndex {
             args.push(i64::try_from(offset)?.into());
         }
 
-        let mut stmt = self.conn.prepare(&sql)?;
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params_from_iter(args.iter()), |row| row.get::<_, String>(0))?;
 
         let mut results = Vec::new();
@@ -314,22 +358,15 @@ impl LibraryIndex {
 
 fn upsert_in(tx: &Transaction<'_>, meta: &AssetMetadata) -> Result<()> {
     let json = serde_json::to_string(meta)?;
-    let unique_tags: Vec<&str> = {
+    fn unique(values: &[String]) -> Vec<&str> {
         let mut seen = std::collections::HashSet::new();
-        meta.tags
+        values
             .iter()
-            .map(|t| t.trim())
-            .filter(|t| !t.is_empty() && seen.insert(*t))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && seen.insert(*s))
             .collect()
-    };
-    let unique_folders: Vec<&str> = {
-        let mut seen = std::collections::HashSet::new();
-        meta.folders
-            .iter()
-            .map(|f| f.trim())
-            .filter(|f| !f.is_empty() && seen.insert(*f))
-            .collect()
-    };
+    }
+    let unique_tags = unique(&meta.tags);
     tx.prepare_cached(
         r#"
         INSERT INTO assets (id, kind, rating, tag_count, added_at, search_text, metadata_json)
@@ -366,7 +403,7 @@ fn upsert_in(tx: &Transaction<'_>, meta: &AssetMetadata) -> Result<()> {
         let mut folder_stmt = tx.prepare_cached(
             "INSERT OR IGNORE INTO asset_folders (asset_id, folder) VALUES (?1, ?2)",
         )?;
-        for folder in unique_folders {
+        for folder in unique(&meta.folders) {
             folder_stmt.execute(params![meta.id, folder])?;
         }
     }

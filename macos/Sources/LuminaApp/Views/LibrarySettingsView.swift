@@ -6,7 +6,8 @@ struct LibrarySettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var entry = LibraryConnection()
     @State private var port = ""
-    @State private var token = ""
+    @State private var automaticPort = true
+    @State private var advanced = false
     @State private var library = ""
     @State private var cache = ""
     @Binding var busy: Bool
@@ -15,92 +16,115 @@ struct LibrarySettingsView: View {
 
     private var manager: ServerManager { store.serverManager }
     private var saved: [LibraryConnection] { manager.connections.entries.filter { $0.mode == entry.mode } }
-    private var active: Bool { entry.id == manager.connections.hostedID || entry.id == manager.connections.remoteID }
+    private var currentMode: LibraryMode { store.currentConnection?.mode ?? .local }
+    private var current: Bool {
+        guard currentMode == entry.mode else { return false }
+        return entry.mode == .local ? library == manager.localLibraryPath : entry == store.currentConnection
+    }
+    private var protected: Bool { entry.id == manager.connections.hostedID || entry.id == manager.connections.remoteID }
+    private var canManage: Bool { current && entry.mode != .remote }
+    private var directoryChanged: Bool { library != manager.localLibraryPath }
+    private var selectedName: String {
+        if let item = store.currentConnection { return item.title }
+        return URL(fileURLWithPath: manager.localLibraryPath).lastPathComponent
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Picker("素材库", selection: Binding(get: { entry.mode }, set: { mode in
-                entry = [manager.connections.nas, manager.connections.remote].compactMap { $0 }
-                    .first { $0.mode == mode } ?? LibraryConnection(mode: mode)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 6) {
+                Image(systemName: store.isConnected ? "checkmark.circle.fill" : "exclamationmark.circle")
+                    .foregroundStyle(store.isConnected ? Color.green : Color.secondary)
+                Text(store.isConnected ? "正在使用" : "上次选择").foregroundStyle(.secondary)
+                Text(currentMode.rawValue + " · " + selectedName).lineLimit(1).truncationMode(.middle)
+            }.font(.callout)
+            Picker("存储位置", selection: Binding(get: { entry.mode }, set: { mode in
+                guard mode != entry.mode else { return }
+                entry = manager.connections.entries.first { $0.mode == mode &&
+                    ($0.id == manager.connections.hostedID || $0.id == manager.connections.remoteID) }
+                    ?? LibraryConnection(mode: mode)
+                advanced = false
+                resetDraft()
             })) {
                 ForEach(LibraryMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            .pickerStyle(.segmented).labelsHidden()
 
             Form {
-                if entry.mode != .local {
-                    HStack {
-                        Picker("已保存连接", selection: Binding<UUID?>(
-                            get: { saved.contains(where: { $0.id == entry.id }) ? entry.id : nil },
-                            set: { id in entry = saved.first { $0.id == id } ?? LibraryConnection(mode: entry.mode) }
-                        )) {
-                            Text("新建连接").tag(nil as UUID?)
-                            ForEach(saved) { item in Text(item.title).tag(Optional(item.id)) }
-                        }
-                        if saved.contains(where: { $0.id == entry.id }) && !active {
-                            Button("移除连接") {
-                                do {
-                                    try store.removeConnection(entry.id)
-                                    entry = LibraryConnection(mode: entry.mode)
-                                } catch { report(error) }
-                            }
-                            .help("只移除保存的连接，保留原素材库")
-                        }
+                Section {
+                    if entry.mode != .local { savedConnections }
+                    switch entry.mode {
+                    case .local: localFields
+                    case .nas: nasFields
+                    case .remote: remoteFields
                     }
-                    TextField("连接名称", text: $entry.name, prompt: Text("选填"))
-                }
-                switch entry.mode {
-                case .local: localFields
-                case .nas: nasFields
-                case .remote: remoteFields
                 }
                 if entry.mode != .remote {
-                    TextField("本机端口", text: $port)
-                    if store.remote == nil && (entry.mode == .local ? manager.connections.nas == nil : active) {
-                        Toggle("开机自动启动后台服务", isOn: Binding(
-                            get: { manager.launchAgentEnabled },
-                            set: { enabled in
-                                Task { await store.setLaunchAgentEnabled(enabled) }
-                            }
-                        ))
+                    Section {
+                        DisclosureGroup("高级设置", isExpanded: $advanced) { advancedFields }
                     }
                 }
             }
             .formStyle(.grouped)
-            .frame(height: 294)
+            .frame(height: advanced ? 398 : entry.mode == .local ? 188 : entry.mode == .nas ? 292 : 228)
 
             if let message {
                 Text(message).font(.callout).foregroundStyle(failed ? .red : .green)
                     .lineLimit(3).textSelection(.enabled)
             }
-
             HStack {
-                Button(busy ? "处理中…" : "验证连接") { perform(verifyOnly: true) }
+                Button("验证连接") { perform(verifyOnly: true) }
                 if busy { ProgressView().controlSize(.small) }
-                if store.remote == nil && (entry.mode == .local ? manager.connections.nas == nil : entry.mode == .nas && active) {
-                    Button(manager.state.isRunning ? "重启服务" : "启动服务") { perform(restart: true) }
-                    if manager.state.isRunning {
-                        Button("停止服务") { Task { await store.stopServer() } }
-                    }
-                }
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }
-                Button("保存并连接") { perform() }
-                    .buttonStyle(.glassProminent)
+                Button(current ? "保存并连接" : "使用此素材库") { perform() }
+                    .buttonStyle(.borderedProminent)
             }
         }
         .disabled(busy)
         .interactiveDismissDisabled(busy)
         .onAppear {
-            port = String(store.serverPort)
-            token = store.localToken
-            library = manager.localLibraryPath
-            cache = manager.localCachePath
-            if let current = store.currentConnection { entry = current }
+            resetDraft()
+            if let item = store.currentConnection { entry = item }
         }
         .onChange(of: entry) { message = nil }
-        .onChange(of: [port, token, library, cache]) { message = nil }
+        .onChange(of: [port, library, cache]) { message = nil }
+        .onChange(of: automaticPort) { message = nil }
+    }
+
+    private func resetDraft() {
+        automaticPort = store.automaticPort
+        port = String(store.serverPort)
+        library = manager.localLibraryPath
+        cache = manager.localCachePath
+        message = nil
+    }
+
+    @ViewBuilder private var savedConnections: some View {
+        if !saved.isEmpty {
+            HStack {
+                Picker("已保存", selection: Binding<UUID?>(
+                    get: { saved.contains(where: { $0.id == entry.id }) ? entry.id : nil },
+                    set: { id in
+                        entry = saved.first { $0.id == id } ?? LibraryConnection(mode: entry.mode)
+                        resetDraft()
+                    }
+                )) {
+                    Text("新建连接").tag(nil as UUID?)
+                    ForEach(saved) { item in
+                        Text(item.title + (store.currentConnection?.id == item.id ? "（当前）" : "")).tag(Optional(item.id))
+                    }
+                }
+                if saved.contains(where: { $0.id == entry.id }) && !protected {
+                    Button("移除") {
+                        do {
+                            try store.removeConnection(entry.id)
+                            entry = LibraryConnection(mode: entry.mode)
+                        } catch { report(error) }
+                    }.help("只移除保存的连接，保留原素材库")
+                }
+            }
+        }
+        TextField("连接名称", text: $entry.name, prompt: Text("选填"))
     }
 
     @ViewBuilder private var localFields: some View {
@@ -111,33 +135,19 @@ struct LibrarySettingsView: View {
                     if LibraryConnection.isSMB(url.path) {
                         entry = LibraryConnection(mode: .nas, address: LibraryConnection.shareAddress(for: url) ?? "", directory: url.path)
                     } else {
-                        library = url.path
-                        token = ServerManager.readToken(in: library) ?? ""
+                        library = url.resolvingSymlinksInPath().path
                     }
                 }
             }
         }
-        HStack {
-            TextField("缓存目录", text: $cache, prompt: Text("默认（素材库/.lumina）"))
-            Button("选择…") { if let url = pickFolder(cache) { cache = url.path } }
-            if !cache.isEmpty { Button("默认") { cache = "" } }
-        }
-        HStack {
-            SecureField("API Token", text: $token, prompt: Text("留空自动读取"))
-            Button("复制") {
-                if !token.isEmpty {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(token, forType: .string)
-                    failed = false
-                    message = "已复制本机 API Token"
-                }
-            }
-        }
+        Text("素材、分类和标签保存在此 Mac。切换目录会打开另一个素材库，原有素材保留在原处。")
+            .font(.caption).foregroundStyle(.secondary)
     }
 
     @ViewBuilder private var nasFields: some View {
         HStack {
             TextField("共享地址", text: Binding(get: { entry.address }, set: { value in
+                guard value != entry.address else { return }
                 entry.address = value
                 entry.directory = ""
             }), prompt: Text("smb://nas.local/共享名"))
@@ -149,8 +159,10 @@ struct LibrarySettingsView: View {
             }
         }
         HStack {
-            TextField("素材库目录", text: .constant(entry.directory), prompt: Text("选择已挂载的共享文件夹"))
-                .disabled(true)
+            LabeledContent("素材库目录") {
+                Text(entry.directory.isEmpty ? "选择已挂载的共享文件夹" : entry.directory)
+                    .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(entry.directory)
+            }
             Button("选择目录…") {
                 if let url = pickFolder(entry.directory.isEmpty ? "/Volumes" : entry.directory) {
                     entry.directory = url.resolvingSymlinksInPath().path
@@ -158,18 +170,71 @@ struct LibrarySettingsView: View {
                 }
             }
         }
-        Text("已挂载时可直接选择目录。原图、标签和分类存入共享文件夹，索引和缩略图缓存在这台 Mac。不会自动导入目录中的散图。")
+        Text("已在 Finder 连接时，直接选择目录即可。原图、分类和标签保存在 NAS，索引和缩略图缓存在此 Mac。")
             .font(.caption).foregroundStyle(.secondary)
     }
 
     @ViewBuilder private var remoteFields: some View {
         TextField("服务地址", text: Binding(get: { entry.address }, set: { value in
-            if !entry.token.isEmpty && entry.address != value { entry.token = "" }
+            if entry.address != value { entry.token = "" }
             entry.address = value
         }), prompt: Text("https://nas.example.com/lumina"))
-        SecureField("API Token", text: $entry.token, prompt: Text("远程 Lumina 服务的 Token"))
-        Text("支持局域网 IP、域名、端口和反向代理路径。浏览器插件仍采集到本机托管的素材库。")
+        SecureField("API Token", text: $entry.token, prompt: Text("远程 Lumina 服务提供的凭据"))
+        Text("用于另一台设备上运行的 Lumina 服务。只有共享文件夹时，请选「NAS · SMB」。")
             .font(.caption).foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder private var advancedFields: some View {
+        if entry.mode == .local {
+            HStack {
+                TextField("缓存目录", text: $cache, prompt: Text("自动 · 素材库内"))
+                Button("选择…") { if let url = pickFolder(cache) { cache = url.path } }
+                if !cache.isEmpty { Button("默认") { cache = "" } }
+            }
+        } else {
+            LabeledContent("缓存", value: "按 NAS 连接独立保存在此 Mac")
+        }
+        HStack {
+            Toggle("自动选择本机端口", isOn: $automaticPort)
+            if automaticPort {
+                if canManage { Text(String(store.serverPort)).foregroundStyle(.secondary).monospacedDigit() }
+            } else {
+                TextField("本机端口", text: $port).labelsHidden().frame(width: 88)
+            }
+        }
+        HStack {
+            LabeledContent("服务凭据", value: "自动管理")
+            if canManage && store.isConnected {
+                Button("复制 API Token") { store.copyServerToken(); failed = false; message = store.statusBanner }
+            }
+        }
+        if canManage {
+            Toggle("登录时自动启动后台服务", isOn: Binding(
+                get: { manager.launchAgentEnabled },
+                set: { enabled in service { await store.setLaunchAgentEnabled(enabled) } }
+            ))
+            HStack {
+                Button("打开缓存") { manager.openCacheInFinder() }
+                Spacer()
+                Button(manager.state.isRunning ? "重启服务" : "启动服务") {
+                    service { await store.restartServer() }
+                }
+                if manager.state.isRunning {
+                    Button("停止服务") { service { await store.stopServer() } }
+                }
+            }
+        }
+    }
+
+    private func service(_ body: @escaping @MainActor () async -> Void) {
+        guard !busy else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            await body()
+            failed = !store.isConnected && manager.state != .stopped
+            message = store.statusBanner
+        }
     }
 
     private func pickFolder(_ current: String) -> URL? {
@@ -186,7 +251,7 @@ struct LibrarySettingsView: View {
         message = error is DecodingError ? "返回内容不是有效的 Lumina 数据，请核对服务地址和代理路径" : error.localizedDescription
     }
 
-    private func perform(verifyOnly: Bool = false, restart: Bool = false) {
+    private func perform(verifyOnly: Bool = false) {
         guard !busy else { return }
         busy = true
         failed = false
@@ -203,9 +268,7 @@ struct LibrarySettingsView: View {
                     if verifyOnly { message = try await client.verify(); return }
                     try await store.connectRemote(target)
                 } else {
-                    guard let number = Int(port), (1...65535).contains(number) else {
-                        throw ConnectionFailure("端口应为 1 到 65535")
-                    }
+                    let number = try await store.hostPort(automatic: automaticPort, custom: port)
                     if target.mode == .nas {
                         if !target.address.isEmpty { target.address = try LibraryConnection.endpoint(target.address, smb: true).absoluteString }
                         if verifyOnly {
@@ -220,16 +283,22 @@ struct LibrarySettingsView: View {
                             throw ConnectionFailure("请在「NAS · SMB」中选择共享目录，索引和凭据会保存在本机")
                         }
                         if verifyOnly {
-                            let key = token.isEmpty ? (ServerManager.readToken(in: library) ?? "") : token
-                            guard !key.isEmpty else { throw ConnectionFailure("请填写 API Token 或先启动本机服务") }
-                            let client = try LibraryConnection(mode: .remote, address: "http://127.0.0.1:\(number)", token: key).remoteClient()
-                            message = try await client.verify(expectedRoot: library)
+                            if current, store.isConnected, number == store.serverPort {
+                                message = try await store.verifyHostedLibrary()
+                            } else {
+                                try await Task.detached {
+                                    try LibraryConnection.probeDirectory(URL(fileURLWithPath: localPath, isDirectory: true))
+                                }.value
+                                message = "目录可读写，连接后会自动启动服务。"
+                            }
                             return
                         }
                     }
-                    try await store.applyHosted(target, port: number, token: token, library: library, cache: cache, restart: restart)
+                    let key = directoryChanged ? "" : store.localToken
+                    try await store.applyHosted(target, port: number, token: key, library: library, cache: cache)
+                    store.automaticPort = automaticPort
                 }
-                if restart { message = store.statusBanner } else { dismiss() }
+                dismiss()
             } catch { report(error) }
         }
     }

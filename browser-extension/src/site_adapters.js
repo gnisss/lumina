@@ -42,13 +42,16 @@
     "data-bg-image",
     "data-lazy-background",
   ];
+  const MEDIA_ATTRS = [...HIGHRES_ATTRS, ...BACKGROUND_ATTRS];
+  const MEDIA_SELECTOR = ["img", "picture source", "video", "video source",
+    ...MEDIA_ATTRS.map(name => `[${name}]`)].join(",");
   const DEFERRED_ATTRS = new Set(["data-src", "data-lazy-src", "data-lazy", "data-url"]);
 
   /**
    * Parses an HTML `srcset` attribute safely even when CDN URLs contain commas
    * (e.g. Cloudinary/Imgix transforms like `w_800,f_auto`).
    */
-  function parseSrcset(srcset) {
+  function parseSrcset(srcset, base = document.baseURI) {
     if (!srcset) return [];
     const results = [];
     let i = 0;
@@ -79,7 +82,7 @@
 
       if (!url) continue;
       let absolute;
-      try { absolute = new URL(url, document.baseURI); } catch { continue; }
+      try { absolute = new URL(url, base); } catch { continue; }
       if (!/^https?:$/.test(absolute.protocol)) continue;
       const num = parseFloat(descriptor);
       const isWidth = descriptor.endsWith("w");
@@ -110,9 +113,9 @@
     const href = img.closest?.("a[href]")?.href || "";
     const picture = img.parentElement?.tagName === "PICTURE" ? img.parentElement : null;
     const mediaParent = tag === "source" ? img.parentElement : (tag === "video" ? img : null);
-    const inputs = [base, current, src, srcset, poster, href];
-    const attrStart = inputs.length;
-    for (const name of HIGHRES_ATTRS.concat(BACKGROUND_ATTRS)) inputs.push(img.getAttribute?.(name) || "");
+    const hasLoadedMedia = Number(img.naturalWidth || img.videoWidth || 0) > 0;
+    const attrs = MEDIA_ATTRS.map(name => img.getAttribute?.(name) || "");
+    const inputs = [base, current, src, srcset, poster, href, hasLoadedMedia, ...attrs];
     const sourceStart = inputs.length;
     if (picture) {
       for (const source of picture.querySelectorAll("source[srcset], source[src]")) {
@@ -145,6 +148,7 @@
     }
 
     const scored = new Map();
+    const sources = new Map();
     let sequence = 0;
     const add = (raw, allowGeneric = false, sourceScore = 0) => {
       if (!raw) return;
@@ -152,9 +156,13 @@
         ? Array.from(raw.matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/gi), match => match[1])
         : [raw];
       for (const value of cssUrls) {
+        // currentSrc, src and srcset often repeat a URL. Preserve the separate
+        // ranking of generic sources and sources restricted to direct media.
+        const prior = sources.get(value);
+        if (prior?.generic === allowGeneric && prior.score >= sourceScore) continue;
+        sources.set(value, { generic: allowGeneric, score: sourceScore });
         const candidates = m.getHighResCandidates(value, base);
-        const direct = candidates.filter(url => m.isLikelyDirectMediaUrl(url, base));
-        const ordered = allowGeneric ? candidates : direct;
+        const ordered = allowGeneric ? candidates : candidates.filter(url => m.isLikelyDirectMediaUrl(url, base));
         for (const [index, url] of ordered.entries()) {
           const score = sourceScore - index * 12 + m.mediaCandidateQualityScore(url, base);
           const old = scored.get(url);
@@ -172,23 +180,22 @@
           : name.includes("highres") || name.includes("full") || name.includes("large")
             ? 260
             : 150 - index;
-        add(img.getAttribute?.(name) || "", false, sourceScore);
+        add(attrs[index], false, sourceScore);
       }
     }
-    for (const name of BACKGROUND_ATTRS) add(img.getAttribute?.(name) || "", false, 100);
+    for (const value of attrs.slice(HIGHRES_ATTRS.length)) add(value, false, 100);
     {
       const variants = [];
       for (const value of inputs.slice(sourceStart)) {
         if (typeof value === "string" && value.includes("url(")) add(value, false, 90);
-        else variants.push(...parseSrcset(value));
+        else variants.push(...parseSrcset(value, base));
       }
-      variants.push(...parseSrcset(srcset));
+      variants.push(...parseSrcset(srcset, base));
       for (const variant of variants) {
         add(variant.url, true, 180 + Math.min(variant.score, 4000) / 10);
       }
     }
-    for (const name of DEFERRED_ATTRS) add(img.getAttribute?.(name) || "", false, 80);
-    const hasLoadedMedia = Number(img.naturalWidth || img.videoWidth || 0) > 0;
+    for (const name of DEFERRED_ATTRS) add(attrs[HIGHRES_ATTRS.indexOf(name)], false, 80);
     add(current, hasLoadedMedia, hasLoadedMedia ? 210 : 70);
     add(src, hasLoadedMedia, hasLoadedMedia ? 120 : 60);
     add(poster, hasLoadedMedia || tag === "video", hasLoadedMedia || tag === "video" ? 120 : 60);
@@ -198,77 +205,67 @@
       .map(([url]) => url);
     // Always retain a URL that the browser actually displayed.
     const fallback = current || img.src;
-    if (list.length === 10 && fallback && !scored.has(fallback) && m.isHttpUrl(fallback)) list[9] = fallback;
+    if (list.length === 10 && fallback && !list.includes(fallback) && m.isHttpUrl(fallback)) list[9] = fallback;
     cache.set(img, { inputs, urls: list });
     return list;
   }
 
-  function collectMediaElements(root = document) {
-    const result = [];
-    const seen = new Set();
-    const add = (el) => {
-      if (!el || seen.has(el)) return;
-      seen.add(el);
-      result.push(el);
-    };
-    const selector = [
-      "img", "picture source", "video", "video source",
-      ...HIGHRES_ATTRS.map(name => `[${name}]`),
-      ...BACKGROUND_ATTRS.map(name => `[${name}]`),
-    ].join(",");
-    try {
-      if (root.matches?.(selector)) add(root);
-      const all = root.querySelectorAll?.("*") || [];
-      for (const el of all) {
-        const tag = String(el.tagName || "").toLowerCase();
-        const knownTag = tag === "img" || tag === "video" || Boolean(el.currentSrc || el.src || el.getAttribute?.("src") || el.getAttribute?.("srcset"))
-          || (tag === "source" && el.parentElement?.tagName === "PICTURE")
-          || (tag === "source" && el.parentElement?.tagName === "VIDEO");
-        const knownAttrs = HIGHRES_ATTRS.concat(BACKGROUND_ATTRS).some(name => el.getAttribute?.(name));
-        if (el.matches?.(selector) || knownTag || knownAttrs) {
-          add(el);
-          continue;
+  function collectMediaElements(root = document, children = []) {
+    const result = new Set();
+    if (root.matches?.(MEDIA_SELECTOR)) result.add(root);
+    for (const el of root.querySelectorAll?.("*") || []) {
+      try {
+        if (el.shadowRoot) children.push(el.shadowRoot);
+        if (el.tagName === "IFRAME" && el.contentDocument) children.push(el.contentDocument);
+        if (el.tagName === "IMG" || el.tagName === "VIDEO" || el.currentSrc || el.src
+            || el.getAttribute?.("src") || el.getAttribute?.("srcset")
+            || (el.matches ? el.matches(MEDIA_SELECTOR) : MEDIA_ATTRS.some(name => el.getAttribute?.(name)))
+            || getComputedStyle(el).backgroundImage?.includes("url(")) {
+          result.add(el);
         }
-        try {
-          const background = getComputedStyle(el).backgroundImage;
-          if (background && background !== "none" && background.includes("url(")) add(el);
-        } catch {}
-      }
-      root.images?.forEach?.(add);
-    } catch {}
-    return result;
-  }
-
-  function walkMediaRoots(root, visit, seen = new Set()) {
-    if (!root || seen.has(root)) return;
-    seen.add(root);
-    visit(root);
-    const elements = [];
-    try { root.querySelectorAll?.("*").forEach(el => elements.push(el)); } catch {}
-    for (const el of elements) {
-      if (el.shadowRoot) walkMediaRoots(el.shadowRoot, visit, seen);
-      if (el.tagName === "IFRAME") {
-        try { if (el.contentDocument) walkMediaRoots(el.contentDocument, visit, seen); } catch {}
-      }
+      } catch { /* One inaccessible frame must not interrupt the rest of the page. */ }
     }
+    root.images?.forEach?.(el => result.add(el));
+    return [...result];
   }
 
-  function collectPageMedia(base = document.baseURI) {
+  function decoration(url) {
+    try {
+      const path = new URL(url).pathname;
+      return /(?:^|[\/_.-])(?:favicons?|icons?|avatars?|spacer|pixel|placeholder|tracking|blank|emoji|sprites?)(?:[\/_.-]|$)/i.test(path)
+        || /(?:^|[\/_.-])(?:16|24|32|48|64)x(?:16|24|32|48|64)(?:[\/_.-]|$)/i.test(path);
+    } catch { return true; }
+  }
+
+  function collectPageMedia(base = document.baseURI, excluded = new Set()) {
     const items = [];
     const seenElements = new Set();
     const seenPrimary = new Set();
     const seenUrls = new Set();
-    walkMediaRoots(document, root => {
-      for (const el of collectMediaElements(root)) {
+    const visited = new Set();
+    function visit(root) {
+      if (!root || visited.has(root)) return;
+      visited.add(root);
+      const children = [];
+      for (const el of collectMediaElements(root, children)) {
         if (seenElements.has(el)) continue;
         seenElements.add(el);
-        const candidates = collectBestCandidatesForElement(el, root.baseURI || base);
+        let candidates = collectBestCandidatesForElement(el, root.baseURI || base);
         if (!candidates.length) continue;
-        // Any high-resolution candidate is sufficient to keep a lazy or hidden image.
-        // Only reject obvious non-media data URLs and tiny tracking pixels.
         const width = Number(el.naturalWidth || el.videoWidth || el.width || 0);
         const height = Number(el.naturalHeight || el.videoHeight || el.height || 0);
-        if (width > 0 && height > 0 && width <= 2 && height <= 2) continue;
+        // The measured dimensions belong only to the loaded URL. An unloaded
+        // data-original, srcset or upgraded CDN URL can still be full size.
+        if (width > 0 && height > 0 && Math.max(width, height) <= 96) {
+          const small = el.currentSrc || el.src || el.getAttribute?.("src");
+          if (small) {
+            try { excluded.add(new URL(small, root.baseURI || base).href); } catch {}
+          }
+          candidates = candidates.filter(url => !excluded.has(url) && !decoration(url));
+        } else if (!width || !height) {
+          candidates = candidates.filter(url => !decoration(url));
+        }
+        if (!candidates.length) continue;
         const primary = candidates[0];
         // Deduplicate by the chosen high-resolution URL. A shared lazy-loading
         // placeholder may appear in many candidate lists and must not suppress
@@ -278,7 +275,9 @@
         candidates.forEach(url => seenUrls.add(url));
         items.push({ element: el, candidates });
       }
-    });
+      children.forEach(visit);
+    }
+    visit(document);
     return items;
   }
 
@@ -354,7 +353,7 @@
     return m.cleanCandidateUrls(result, base).slice(0, 10);
   }
 
-  function getPinterestFeedSnapshot(root = document, base = document.baseURI) {
+  function getPinterestFeedSnapshot(root = document) {
     if (site !== "Pinterest") return null;
     let script = null;
     try {
@@ -462,12 +461,23 @@
       prepend: false,
       redux_normalize_feed: true,
     };
-    const allPins = [];
-    const seen = new Set();
-    let bookmark = "";
-    for (let page = 0; page < 8; page += 1) {
+    return pinterestFeedItems(base, expectedCount, optionsBase);
+  }
+
+  async function pinterestFeedItems(base, expectedCount, optionsBase, snapshot = null) {
+    const allPins = snapshot ? [...snapshot.pins] : [];
+    const seenPins = new Set(allPins.map(pin => pin.id || pin.image_signature || pin.node_id));
+    let bookmark = snapshot?.nextBookmark || "";
+
+    // A board feed is usually 47 items and Pinterest returns 25 per page. Keep
+    // pagination bounded so a malformed bookmark cannot turn a scan into an
+    // unbounded network loop.
+    for (let page = 0; page < 8 && (bookmark || (!snapshot && page === 0)); page += 1) {
+      if (expectedCount > 0 && allPins.length >= expectedCount) break;
+      if (typeof fetch !== "function") break;
       const options = { ...optionsBase };
       if (bookmark) options.bookmarks = [bookmark];
+      if (snapshot) delete options.add_vase;
       const data = encodeURIComponent(JSON.stringify({ options, context: {} }));
       const sourceUrl = encodeURIComponent(`${location.pathname}${location.search || ""}`);
       try {
@@ -478,36 +488,54 @@
             "X-Requested-With": "XMLHttpRequest",
             "X-Pinterest-AppState": "active",
             "X-Pinterest-PWS-Handler": "www/[username]/[slug]/[section_slug].js",
+            ...(snapshot && { "X-APP-VERSION": "c643827" }),
           },
         });
         if (!response.ok) break;
-        const feed = (await response.json())?.resource_response;
-        const pins = Array.isArray(feed?.data) ? feed.data.filter(pin => pin && pin.type === "pin") : [];
-        for (const pin of pins) {
-          const key = pin.id || pin.image_signature || pin.node_id;
-          if (!key || seen.has(key)) continue;
-          seen.add(key);
-          allPins.push(pin);
+        const json = await response.json();
+        const feed = json?.resource_response;
+        const nextPins = Array.isArray(feed?.data) ? feed.data.filter(pin => pin && pin.type === "pin") : [];
+        for (const pin of nextPins) {
           if (expectedCount > 0 && allPins.length >= expectedCount) break;
+          const key = pin.id || pin.image_signature || pin.node_id;
+          if (!key || seenPins.has(key)) continue;
+          seenPins.add(key);
+          allPins.push(pin);
         }
-        const next = feed?.bookmark || "";
-        if (expectedCount > 0 && allPins.length >= expectedCount) break;
+        const next = feed?.bookmark || (snapshot && feed?.nextBookmark) || "";
         if (!next || next === bookmark) break;
         bookmark = next;
       } catch {
         break;
       }
     }
+
+    return pinterestItems(expectedCount > 0 ? allPins.slice(0, expectedCount) : allPins, base);
+  }
+
+  function pinterestItems(pins, base) {
     const page = pageContext();
-    return allPins.map(pin => {
+    return pins.map(pin => {
       const candidates = pinterestPinCandidates(pin, base);
       if (!candidates.length) return null;
       return { media_url: candidates[0], candidate_urls: candidates, ...page };
     }).filter(Boolean);
   }
 
+  // A complete initial board already carries every original. Keep scrolling
+  // for virtualized, paginated, duplicate or partially decoded boards.
+  function completePinterestBoard(base = document.baseURI) {
+    const snapshot = getPinterestFeedSnapshot();
+    if (!snapshot?.expectedCount || snapshot.nextBookmark || snapshot.pins.length !== snapshot.expectedCount) return null;
+    const { pins } = snapshot;
+    if (!pins.every(pin => pin.id && m.isLikelyDirectImageUrl(pin.images?.orig?.url, base))
+        || new Set(pins.map(pin => pin.id)).size !== pins.length) return null;
+    const items = pinterestItems(pins, base);
+    return items.length === pins.length ? items : null;
+  }
+
   async function collectPinterestPageItems(base = document.baseURI) {
-    const snapshot = getPinterestFeedSnapshot(document, base);
+    const snapshot = getPinterestFeedSnapshot();
     if (!snapshot) {
       const match = String(document.body?.innerText || "").match(/(\d+)\s*张\s*Pin\s*图/i);
       const expectedCount = Number(match?.[1] || 0);
@@ -516,58 +544,7 @@
       const domItems = collectPinterestDomItems(base, expectedCount);
       return domItems.length ? domItems : null;
     }
-    const allPins = [...snapshot.pins];
-    const seenPins = new Set(allPins.map(pin => pin.id || pin.image_signature || pin.node_id));
-    let bookmark = snapshot.nextBookmark;
-
-    // A board feed is usually 47 items and Pinterest returns 25 per page. Keep
-    // pagination bounded so a malformed bookmark cannot turn a scan into an
-    // unbounded network loop.
-    for (let page = 0; bookmark && page < 8; page += 1) {
-      if (snapshot.expectedCount > 0 && allPins.length >= snapshot.expectedCount) break;
-      if (typeof fetch !== "function") break;
-      const options = { ...snapshot.options, bookmarks: [bookmark] };
-      delete options.add_vase;
-      const data = encodeURIComponent(JSON.stringify({ options, context: {} }));
-      const sourceUrl = encodeURIComponent(`${location.pathname}${location.search || ""}`);
-      let response;
-      try {
-        response = await fetch(`/resource/BoardFeedResource/get/?source_url=${sourceUrl}&data=${data}&_=${Date.now()}`, {
-          credentials: "include",
-          headers: {
-            Accept: "application/json, text/javascript, */*; q=0.01",
-            "X-Requested-With": "XMLHttpRequest",
-            "X-Pinterest-AppState": "active",
-            "X-Pinterest-PWS-Handler": "www/[username]/[slug]/[section_slug].js",
-            "X-APP-VERSION": "c643827",
-          },
-        });
-        if (!response.ok) break;
-        const json = await response.json();
-        const feed = json?.resource_response;
-        const nextPins = Array.isArray(feed?.data) ? feed.data.filter(pin => pin && pin.type === "pin") : [];
-        for (const pin of nextPins) {
-          if (snapshot.expectedCount > 0 && allPins.length >= snapshot.expectedCount) break;
-          const key = pin.id || pin.image_signature || pin.node_id;
-          if (!key || seenPins.has(key)) continue;
-          seenPins.add(key);
-          allPins.push(pin);
-        }
-        const next = feed?.bookmark || feed?.nextBookmark || "";
-        if (!next || next === bookmark) break;
-        bookmark = next;
-      } catch {
-        break;
-      }
-    }
-
-    const page = pageContext();
-    const pins = snapshot.expectedCount > 0 ? allPins.slice(0, snapshot.expectedCount) : allPins;
-    const items = pins.map(pin => {
-      const candidates = pinterestPinCandidates(pin, base);
-      if (!candidates.length) return null;
-      return { media_url: candidates[0], candidate_urls: candidates, ...page };
-    }).filter(Boolean);
+    const items = await pinterestFeedItems(base, snapshot.expectedCount, snapshot.options, snapshot);
     if (snapshot.expectedCount > 0 && items.length < snapshot.expectedCount) {
       const domItems = collectPinterestDomItems(base, snapshot.expectedCount);
       const seen = new Set(items.map(item => item.media_url));
@@ -579,6 +556,20 @@
       }
     }
     return items;
+  }
+
+  // Only read this document's resource timings during an explicit scan. Never
+  // collect another tab's traffic or submit stream fragments as separate videos.
+  function resourceMedia(entries, since = 0) {
+    const urls = new Set();
+    for (const entry of entries) {
+      if (entry.startTime < since || !["img", "video", "css", "fetch", "xmlhttprequest"].includes(entry.initiatorType)) continue;
+      const url = entry.name;
+      if (!m.isLikelyDirectMediaUrl(url) || decoration(url) || /\.(ts|m4s|m4a|aac)(?:[?#]|$)/i.test(url)) continue;
+      if (!m.isLikelyDirectVideoUrl(url) && entry.decodedBodySize > 0 && entry.decodedBodySize < 4096) continue;
+      urls.add(url);
+    }
+    return [...urls];
   }
 
   function extractEmbeddedMediaUrls(root = document, base = document.baseURI) {
@@ -620,49 +611,10 @@
       return result;
     };
 
-    const parseJsonScript = script => {
-      const text = script?.textContent || script?.innerText || "";
-      if (!text.trim()) return null;
-      try { return JSON.parse(text); } catch {}
-      // Some Pinterest shells wrap the JSON in an assignment or HTML escape.
-      const start = text.indexOf("{");
-      const end = text.lastIndexOf("}");
-      if (start < 0 || end <= start) return null;
-      try {
-        return JSON.parse(text.slice(start, end + 1)
-          .replace(/&quot;/g, '"')
-          .replace(/&#x2F;/gi, "/"));
-      } catch {
-        return null;
-      }
-    };
-
-    const pinterestUrl = value => {
-      if (!value || typeof value !== "string") return "";
-      let normalized = value
-        .replace(/\\u002F/gi, "/")
-        .replace(/\\\//g, "/")
-        .replace(/&amp;/g, "&")
-        .trim();
-      try {
-        const parsed = new URL(normalized, base);
-        return /^https?:$/.test(parsed.protocol) ? parsed.href : "";
-      } catch {
-        return "";
-      }
-    };
-
-    const imageKeyScore = key => {
-      const value = String(key || "").toLowerCase();
-      if (value === "orig" || value === "original" || value === "originals") return 100000;
-      const match = value.match(/^(\d+)x(?:\d+)?$/);
-      return match ? Number(match[1]) : 0;
-    };
-
     const collectUrlValues = (value, out = []) => {
       if (!value) return out;
       if (typeof value === "string") {
-        const url = pinterestUrl(value);
+        const url = pinterestImageUrl(value, base);
         if (url) out.push({ url, score: 0 });
         return out;
       }
@@ -677,7 +629,7 @@
       for (const [key, entry] of Object.entries(value)) {
         if (key === "url" || key === "src" || key === "source_url" || key === "download_url") {
           if (typeof entry === "string") {
-            const url = pinterestUrl(entry);
+            const url = pinterestImageUrl(entry, base);
             if (url) out.push({ url, score: dimensions });
           }
         } else if (typeof entry === "object") {
@@ -693,7 +645,7 @@
       const images = pin.images;
       if (images && typeof images === "object") {
         for (const [key, value] of Object.entries(images)) {
-          const keyScore = imageKeyScore(key);
+          const keyScore = pinterestImageScore(key);
           if (!keyScore) continue;
           for (const item of collectUrlValues(value)) {
             imageCandidates.push({ ...item, score: item.score + keyScore });
@@ -714,7 +666,7 @@
     };
 
     for (const script of pinterestScripts()) {
-      const payload = parseJsonScript(script);
+      const payload = parsePinterestJsonScript(script);
       const pins = payload?.initialReduxState?.pins;
       if (!pins || typeof pins !== "object") continue;
       for (const pin of Object.values(pins)) addPinterestPin(pin);
@@ -782,7 +734,7 @@
     if (!img) return "";
     const picture = img.parentElement?.tagName === "PICTURE" ? img.parentElement : null;
     const sources = Array.from(picture?.querySelectorAll("source[srcset]") || [], el => el.srcset);
-    const ranked = rankSrcset([...sources, img.getAttribute("srcset")].flatMap(parseSrcset));
+    const ranked = rankSrcset([...sources, img.getAttribute("srcset")].flatMap(value => parseSrcset(value)));
     const raw = ranked[0] || HIGHRES_ATTRS.map(k => img.getAttribute(k)).find(u => m.isHttpUrl(u, document.baseURI))
       || img.currentSrc || img.getAttribute("src");
     return m.isHttpUrl(raw, document.baseURI) ? new URL(raw, document.baseURI).href : "";
@@ -795,14 +747,15 @@
     pageContext,
     bestFromSrcset,
     collectBestCandidatesForElement,
-    collectMediaElements,
+    collectMediaElements: root => collectMediaElements(root),
     collectPageMedia,
+    completePinterestBoard,
     collectPinterestPageItems,
     collectPinterestDomItems,
     collectPinterestBoardFeedById,
-    extractEmbeddedMediaUrls,
+    extractEmbeddedMediaUrls, resourceMedia, decoration,
     detectSiteTag: () => site,
-    parseSrcset,
+    parseSrcset: value => parseSrcset(value),
     extractContextForElement,
   };
 })();

@@ -3,8 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Lumina"
-VERSION="0.2.5"
-BUILD_NUM="15"
+VERSION="0.2.10"
+BUILD_NUM="24"
 BUNDLE_ID="com.lumina.app"
 DIST_DIR="${LUMINA_DIST_DIR:-$ROOT_DIR/dist}"
 APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
@@ -32,12 +32,13 @@ rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$ROOT_DIR/macos/.build/release/LuminaApp" "$MACOS_DIR/LuminaApp"
+cp "$ROOT_DIR/macos/.build/release/LuminaCollectorHost" "$MACOS_DIR/LuminaCollectorHost"
 cp "$ROOT_DIR/macos/.build/release/LuminaUpdater" "$MACOS_DIR/LuminaUpdater"
 cp "$ROOT_DIR/macos/Resources/UpdatePublicKey.txt" "$RESOURCES_DIR/"
 cp "$ROOT_DIR/target/release/lumina-server" "$MACOS_DIR/lumina-server"
 chmod +x "$MACOS_DIR/LuminaApp" "$MACOS_DIR/lumina-server"
 # Swift's linker debug map records absolute paths to local object files.
-xcrun strip -S "$MACOS_DIR/LuminaApp" "$MACOS_DIR/LuminaUpdater"
+xcrun strip -S "$MACOS_DIR/LuminaCollectorHost" "$MACOS_DIR/LuminaApp" "$MACOS_DIR/LuminaUpdater"
 
 bash "$ROOT_DIR/scripts/bundle-video-tools.sh" "$RESOURCES_DIR/video-tools"
 
@@ -74,6 +75,15 @@ cat > "$CONTENTS/Info.plist" <<EOF
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>${BUNDLE_ID}</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>com.lumina.app.asset</string>
+      <key>CFBundleURLSchemes</key>
+      <array><string>lumina</string></array>
+    </dict>
+  </array>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
@@ -109,6 +119,7 @@ EOF
 
 # Sign after stripping and bundling resources, including the nested server.
 codesign --force --sign - "$MACOS_DIR/lumina-server"
+codesign --force --sign - "$MACOS_DIR/LuminaCollectorHost"
 codesign --force --sign - "$MACOS_DIR/LuminaUpdater"
 codesign --force --sign - "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"

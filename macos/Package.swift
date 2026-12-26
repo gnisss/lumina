@@ -8,13 +8,17 @@ let package = Package(
     ],
     products: [
         .executable(name: "LuminaApp", targets: ["LuminaApp"]),
+        .executable(name: "LuminaCollectorHost", targets: ["LuminaCollectorHost"]),
         .executable(name: "LuminaUpdater", targets: ["LuminaUpdater"])
     ],
     targets: [
+        .target(name: "CollectorBridge"),
+        .executableTarget(name: "LuminaCollectorHost", dependencies: ["CollectorBridge"]),
         .executableTarget(name: "LuminaUpdater"),
-        .testTarget(name: "LuminaAppTests", dependencies: ["LuminaApp"]),
+        .testTarget(name: "LuminaAppTests", dependencies: ["LuminaApp", "CollectorBridge"]),
         .executableTarget(
             name: "LuminaApp",
+            dependencies: ["CollectorBridge"],
             path: "Sources/LuminaApp"
         )
     ]

@@ -25,18 +25,34 @@ struct LuminaApp: App {
             MainSplitView()
                 .environment(store)
                 .frame(minWidth: 1024, minHeight: 680)
+                .onOpenURL { url in store.openAssetLink(url) }
                 .task {
                     appDelegate.onTerminate = { [store] in
+                        store.clearPreviews(Set(store.assets.map(\.id)))
                         store.serverManager.stopManagedProcess()
                     }
                     store.updater.start()
+                    store.confirmUpdateIfRemote()
                     await store.bootstrapAndConnect()
+                    store.resolvePendingLink()
+                    if store.remote == nil { await store.confirmLocalUpdate() }
+                    if await store.collector.sync() {
+                        store.report("采集器已就绪，请打开浏览器插件，点击「更新采集器」。")
+                    } else if store.collector.error != nil {
+                        store.report("采集器未能同步，请在「设置 → 采集器」中检查目录。", keep: true)
+                    }
+                    await store.registerCollector()
                 }
         }
-        .windowStyle(.automatic)
-        .windowToolbarStyle(.unified)
+        .windowStyle(.titleBar)
+        .windowToolbarStyle(.unified(showsTitle: false))
+        .defaultSize(width: 1366, height: 860)
         .commands {
             CommandGroup(after: .appInfo) {
+                Button("浏览器采集器…") {
+                    store.settingsTab = .collector
+                    store.showConnectionSheet = true
+                }.disabled(store.showConnectionSheet || store.previewAssetID != nil)
                 UpdateMenuButton().environment(store)
             }
             CommandGroup(after: .newItem) {
@@ -50,15 +66,26 @@ struct LuminaApp: App {
                 }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
 
+                Button("搜索素材") { store.searchFocusRequest += 1 }
+                    .keyboardShortcut("f", modifiers: .command)
+                    .disabled(store.showConnectionSheet || store.showNewFolderSheet || store.renamingFolder != nil)
+                Button("任务与操作") { store.showActivity.toggle() }
+                    .keyboardShortcut("j", modifiers: .command)
+                    .disabled(store.previewAssetID != nil)
+
                 Button("全选当前素材") {
                     store.selectAllFiltered()
                 }
                 .keyboardShortcut("a", modifiers: [.command, .shift])
 
                 Button("刷新素材库") {
-                    Task { await store.connectAndReload() }
+                    Task { await store.refreshLibrary() }
                 }
                 .keyboardShortcut("r", modifiers: .command)
+                if store.remote == nil {
+                    Button("重新扫描并重建索引") { Task { await store.refreshLibrary(rebuild: true) } }
+                        .disabled(store.isRefreshing)
+                }
             }
             // Keep standard Cmd+Z for TextField/TextEditor editing intact.
             CommandGroup(after: .undoRedo) {
@@ -103,7 +130,7 @@ private struct MenuBarContentView: View {
         }
 
         Button("刷新素材库") {
-            Task { await store.connectAndReload() }
+            Task { await store.refreshLibrary() }
         }
         .disabled(store.remote == nil && !state.isRunning && !store.isConnected)
 
@@ -136,8 +163,11 @@ private struct MenuBarContentView: View {
             Divider()
         }
 
-        Button("复制 API Token") {
-            store.copyServerToken()
+        Button("浏览器采集器…") {
+            store.settingsTab = .collector
+            store.showConnectionSheet = true
+            openWindow(id: "main")
+            NSApp.activate()
         }
 
         UpdateMenuButton()

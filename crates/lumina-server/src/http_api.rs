@@ -152,6 +152,7 @@ pub struct LocalImportRequest {
     pub auto_tag: Option<bool>,
     #[serde(default)]
     pub preserve_original: bool,
+    pub external_owner: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -205,7 +206,11 @@ pub async fn run_http_server(state: AppState, port: u16) -> Result<()> {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::HeaderName::from_static("x-lumina-library"),
+        ]);
 
     let app = Router::new()
         .route("/api/v1/health", get(health))
@@ -224,10 +229,7 @@ pub async fn run_http_server(state: AppState, port: u16) -> Result<()> {
             "/api/v1/assets/{id}",
             get(get_asset).patch(patch_asset).delete(delete_asset),
         )
-        .route(
-            "/api/v1/assets/{id}/migrate",
-            post(migrate_asset).layer(DefaultBodyLimit::max(MAX_DOWNLOAD_BYTES)),
-        )
+        .route("/api/v1/assets/{id}/migrate", post(migrate_asset))
         .route("/api/v1/assets/{id}/thumbnail", get(get_thumbnail))
         .route("/api/v1/assets/{id}/file", get(get_file))
         .route("/api/v1/assets/{id}/auto-tag", post(trigger_auto_tag))
@@ -313,23 +315,45 @@ fn check_auth(headers: &HeaderMap, expected: &str) -> Result<(), (StatusCode, St
     }
 }
 
+// A paired collector may have an unfinished job when the same port starts
+// serving another library. Reject stale destinations before touching storage.
+fn check_destination(headers: &HeaderMap, state: &AppState) -> Result<(), (StatusCode, String)> {
+    if let Some(expected) = headers.get("x-lumina-library") {
+        let root = state.storage.root().to_string_lossy();
+        let current = format!("{:x}", Sha256::digest(root.as_bytes()));
+        if expected.as_bytes() != current.as_bytes() {
+            return Err((
+                StatusCode::CONFLICT,
+                "素材库已切换，请重新打开采集器".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct HealthQuery {
+    since: Option<String>,
+    signature: Option<String>,
+}
+
 async fn health(
     State(state): State<AppState>,
+    Query(query): Query<HealthQuery>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     check_auth(&headers, &state.token)?;
+    check_destination(&headers, &state)?;
     if !state.storage.assets_root().is_dir() {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             "素材库已断开，请重新挂载共享目录".into(),
         ));
     }
-    let total = {
-        let mut guard = lock(&state.lib);
-        guard.refresh_if_changed().map_err(internal_error)?;
-        guard.index.count().map_err(internal_error)?
-    };
-    let source = state.storage.source_signature().map_err(internal_error)?;
+    let mut guard = lock(&state.lib);
+    guard.refresh_if_changed().map_err(internal_error)?;
+    let total = guard.index.count().map_err(internal_error)?;
+    let source = guard.indexed_signature();
     let signature_input = format!(
         "{}:{}:{}:{}:{}:{}",
         source.assets_modified_ns,
@@ -340,7 +364,28 @@ async fn health(
         source.folders_size
     );
     let library_signature = format!("{:x}", Sha256::digest(signature_input.as_bytes()));
+    let revision = guard.revision();
+    let mut delta = None;
+    if let Some(since) = query.since
+        && (since != revision || query.signature.as_ref() != Some(&library_signature))
+        && let Some(ids) = guard.changed_ids(&since).map_err(internal_error)?
+    {
+        let mut items = Vec::new();
+        let mut removed = Vec::new();
+        for id in ids {
+            if let Some(item) = guard.index.indexed_asset(&id).map_err(internal_error)? {
+                items.push(item);
+            } else {
+                removed.push(id);
+            }
+        }
+        delta = Some(
+            json!({"items":items,"removed":removed,"folders":facet_list(guard.list_folders().map_err(internal_error)?)}),
+        );
+    }
     Ok(Json(json!({
+        "revision": revision,
+        "delta": delta,
         "ok": true,
         "service": "lumina-server",
         "version": env!("CARGO_PKG_VERSION"),
@@ -389,6 +434,33 @@ fn same_origin(a: &str, b: &str) -> bool {
     ua.origin() == ub.origin()
 }
 
+// Testing a connection and saving it must apply the same credential policy.
+fn agent_options(
+    existing: &AgentConfig,
+    endpoint: &str,
+    protocol: Option<VlmProtocol>,
+    key: Option<&str>,
+    clear: Option<bool>,
+) -> (Option<String>, VlmProtocol) {
+    let api_key = if clear == Some(true) {
+        None
+    } else if let Some(key) = key.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(key.to_owned())
+    } else if same_origin(endpoint, &existing.endpoint) {
+        existing.api_key.clone()
+    } else {
+        None
+    };
+    let protocol = protocol.unwrap_or_else(|| {
+        if endpoint == existing.endpoint {
+            existing.protocol
+        } else {
+            AgentConfig::infer_protocol(endpoint)
+        }
+    });
+    (api_key, protocol)
+}
+
 async fn get_agent_config(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -425,29 +497,13 @@ async fn update_agent_config(
         .write()
         .unwrap_or_else(|e| e.into_inner());
     let existing = &*config;
-    let api_key = if req.clear_api_key.unwrap_or(false) {
-        None
-    } else if let Some(key) = req
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-    {
-        Some(key.to_string())
-    } else if same_origin(&endpoint, &existing.endpoint) {
-        existing.api_key.clone()
-    } else {
-        // Never carry a saved API key over to a different origin automatically.
-        None
-    };
-
-    let protocol = req.protocol.unwrap_or_else(|| {
-        if endpoint == existing.endpoint {
-            existing.protocol
-        } else {
-            AgentConfig::infer_protocol(&endpoint)
-        }
-    });
+    let (api_key, protocol) = agent_options(
+        existing,
+        &endpoint,
+        req.protocol,
+        req.api_key.as_deref(),
+        req.clear_api_key,
+    );
     let next = AgentConfig {
         endpoint,
         model: req.model.trim().to_string(),
@@ -477,28 +533,13 @@ async fn list_agent_models(
         .map(str::to_string)
         .unwrap_or_else(|| existing.endpoint.clone());
 
-    let api_key = if req.clear_api_key.unwrap_or(false) {
-        None
-    } else if let Some(key) = req
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-    {
-        Some(key.to_string())
-    } else if same_origin(&endpoint, &existing.endpoint) {
-        existing.api_key.clone()
-    } else {
-        None
-    };
-
-    let protocol = req.protocol.unwrap_or_else(|| {
-        if endpoint == existing.endpoint {
-            existing.protocol
-        } else {
-            AgentConfig::infer_protocol(&endpoint)
-        }
-    });
+    let (api_key, protocol) = agent_options(
+        &existing,
+        &endpoint,
+        req.protocol,
+        req.api_key.as_deref(),
+        req.clear_api_key,
+    );
     let probe_cfg = AgentConfig {
         endpoint,
         model: existing.model,
@@ -523,7 +564,8 @@ async fn stats(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     check_auth(&headers, &state.token)?;
-    let guard = lock(&state.lib);
+    let mut guard = lock(&state.lib);
+    guard.refresh_if_changed().map_err(internal_error)?;
     let mut result = folder_response(&guard)?;
     result["total_assets"] = json!(guard.index.count().map_err(internal_error)?);
     result["tags"] = facet_list(guard.index.tag_counts().map_err(internal_error)?);
@@ -549,7 +591,10 @@ async fn list_folders(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     check_auth(&headers, &state.token)?;
-    Ok(Json(folder_response(&lock(&state.lib))?))
+    check_destination(&headers, &state)?;
+    let mut guard = lock(&state.lib);
+    guard.refresh_if_changed().map_err(internal_error)?;
+    Ok(Json(folder_response(&guard)?))
 }
 
 // Older extension builds still expose a "create folder" command.
@@ -615,11 +660,31 @@ async fn change_folder(
     .map_err(internal_error)?
 }
 
+#[derive(Serialize)]
+struct SearchResponse {
+    count: usize,
+    items: Vec<AssetMetadata>,
+}
+
+// Preserve the exact JSON numbers previously produced by json! (including
+// color ratios near rounding thresholds) without building a second JSON tree.
+struct SearchFormat;
+
+impl serde_json::ser::Formatter for SearchFormat {
+    fn write_f32<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        value: f32,
+    ) -> std::io::Result<()> {
+        self.write_f64(writer, f64::from(value))
+    }
+}
+
 async fn search(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(params): Query<SearchParams>,
-) -> Result<Json<Value>, (StatusCode, String)> {
+) -> Result<Response, (StatusCode, String)> {
     check_auth(&headers, &state.token)?;
     let kind = match params
         .kind
@@ -656,7 +721,18 @@ async fn search(
     let mut guard = lock(&state.lib);
     guard.refresh_if_changed().map_err(internal_error)?;
     let items = guard.search(&filter).map_err(bad_request)?;
-    Ok(Json(json!({ "count": items.len(), "items": items })))
+    drop(guard);
+    let mut bytes = Vec::with_capacity(items.len() * 512);
+    SearchResponse {
+        count: items.len(),
+        items,
+    }
+    .serialize(&mut serde_json::Serializer::with_formatter(
+        &mut bytes,
+        SearchFormat,
+    ))
+    .map_err(internal_error)?;
+    Ok(([(CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 
 async fn get_asset(
@@ -718,30 +794,84 @@ async fn delete_asset(
     Ok(Json(json!({ "deleted": true, "id": id })))
 }
 
+struct StagedFile(PathBuf);
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[derive(Deserialize)]
+struct MigrationRequest {
+    owner: Option<String>,
+}
+
 async fn migrate_asset(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(request): Query<MigrationRequest>,
     body: Body,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
     check_folder_write(&headers, &state.token)?;
     validate_asset_id(&id).map_err(bad_request)?;
-    let body = axum::body::to_bytes(body, MAX_DOWNLOAD_BYTES)
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("读取迁移文件失败：{e}")))?;
+    let meta = state.storage.read_metadata(&id).map_err(bad_request)?;
+    let conflict = |message: &str| (StatusCode::CONFLICT, message.to_string());
+    if meta.external_path.is_none() {
+        return Err(conflict("素材已迁入，请刷新"));
+    }
+    if meta.external_owner.is_some() && meta.external_owner != request.owner {
+        return Err(conflict("请在来源设备迁移"));
+    }
+    let mut stream = body.into_data_stream();
+    let first = stream.next().await.transpose().map_err(bad_request)?;
     let lib = state.lib.clone();
-    let asset = tokio::task::spawn_blocking(move || {
-        let mut guard = lock(&lib);
-        if body.is_empty() {
-            guard.migrate_external(&id)
-        } else {
-            guard.migrate_external_from_bytes(&id, &body)
+    let asset = if let Some(first) = first {
+        if request.owner.as_deref().is_none_or(str::is_empty) {
+            return Err(conflict("请使用新版客户端在原件所在设备迁移"));
         }
-    })
-    .await
+        let stage = StagedFile(
+            state
+                .storage
+                .asset_dir(&id)
+                .join(format!(".{}.migration", Ulid::new())),
+        );
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stage.0)
+            .await
+            .map_err(internal_error)?;
+        let mut total = 0u64;
+        let mut chunk = Some(first);
+        while let Some(bytes) = chunk {
+            total += bytes.len() as u64;
+            if total > meta.file_size {
+                return Err(conflict("原文件大小已变化，已停止迁移"));
+            }
+            file.write_all(&bytes).await.map_err(internal_error)?;
+            chunk = stream.next().await.transpose().map_err(bad_request)?;
+        }
+        file.flush().await.map_err(internal_error)?;
+        drop(file);
+        if total != meta.file_size {
+            return Err(conflict("迁移文件不完整"));
+        }
+        tokio::task::spawn_blocking(move || {
+            let verified = lumina_core::VerifiedMigration::read(&stage.0)?;
+            lock(&lib).migrate_staged(&id, verified, request.owner.as_deref())
+        })
+        .await
+    } else {
+        tokio::task::spawn_blocking(move || lock(&lib).migrate_external(&id)).await
+    }
     .map_err(internal_error)?
-    .map_err(internal_error)?;
-    Ok(Json(json!({ "asset": asset, "migrated": true })))
+    .map_err(|e| conflict(&e.to_string()))?;
+    Ok(Json(
+        json!({"asset":asset,"migrated":true,"verified_hash":asset.content_hash}),
+    ))
 }
 
 async fn get_thumbnail(
@@ -758,13 +888,25 @@ async fn get_thumbnail(
 // A library on SMB can be opened on a Mac with a completely empty local cache.
 async fn ensure_thumbnail(state: &AppState, id: &str) -> Result<PathBuf, (StatusCode, String)> {
     let path = state.storage.thumbnail_path(id);
+    if !state.storage.metadata_path(id).is_file() {
+        state.storage.clear_previews(id);
+        return Err((StatusCode::NOT_FOUND, "素材不存在".into()));
+    }
     if !path.exists() {
         let storage = state.storage.clone();
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
-            if let Ok(mut meta) = storage.read_metadata(&id) {
-                let original = storage.original_path(&meta);
-                lumina_media::enrich(&storage, &mut meta, &original);
+            if let Ok(meta) = storage.read_metadata(&id) {
+                let Ok(original) = storage.verified_original(&meta) else {
+                    return;
+                };
+                let target = storage.thumbnail_path(&id);
+                let temporary = StagedFile(target.with_file_name(format!(".{}.jpg", Ulid::new())));
+                if lumina_media::preview(&original, &meta, &temporary.0).is_ok()
+                    && storage.metadata_path(&id).is_file()
+                {
+                    let _ = std::fs::rename(&temporary.0, target);
+                }
             }
         })
         .await
@@ -786,8 +928,13 @@ async fn get_file(
             .get(&id)
             .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?
     };
-    let path = state.storage.original_path(&meta);
-    serve_local_file(&path, mime_for_ext(&meta.ext)).await
+    let mime = mime_for_ext(&meta.ext);
+    let storage = state.storage.clone();
+    let path = tokio::task::spawn_blocking(move || storage.verified_original(&meta))
+        .await
+        .map_err(internal_error)?
+        .map_err(|_| (StatusCode::NOT_FOUND, "请在来源设备核对外部原件".into()))?;
+    serve_local_file(&path, mime).await
 }
 
 async fn serve_local_file(
@@ -845,7 +992,8 @@ async fn trigger_auto_tag(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     check_auth(&headers, &state.token)?;
-    let (_, proposal) = analyze_asset(&state, &id).await?;
+    let (_, proposal) =
+        analyze_asset(&state, &id, TagMode::Suggest, &state.current_agent_config()).await?;
     Ok(Json(json!({ "proposal": proposal })))
 }
 
@@ -865,7 +1013,8 @@ async fn recognize_asset(
         return Err(bad_request("无效的批次标识"));
     }
     for attempt in 0..3 {
-        let (before, proposal) = analyze_asset(&state, &id).await?;
+        let (before, proposal) =
+            analyze_asset(&state, &id, TagMode::Suggest, &state.current_agent_config()).await?;
         let mut patch = proposal
             .patches
             .first()
@@ -881,7 +1030,9 @@ async fn recognize_asset(
         match apply_result {
             Ok((asset, changed)) => return Ok(Json(json!({ "asset": asset, "changed": changed }))),
             Err(err)
-                if attempt < 2 && err.to_string().contains("识别期间标签、分类或描述已更改") =>
+                if before.kind != MediaKind::Video
+                    && attempt < 2
+                    && err.to_string().contains("识别期间标签、分类或描述已更改") =>
             {
                 // Automatic tagging or another client may have completed while the
                 // model was thinking. Re-read the asset and apply a fresh proposal.
@@ -896,6 +1047,8 @@ async fn recognize_asset(
 async fn analyze_asset(
     state: &AppState,
     id: &str,
+    mode: TagMode,
+    config: &AgentConfig,
 ) -> Result<(AssetMetadata, ChangeProposal), (StatusCode, String)> {
     validate_asset_id(id).map_err(bad_request)?;
     let _permit = state
@@ -903,25 +1056,32 @@ async fn analyze_asset(
         .acquire()
         .await
         .map_err(internal_error)?;
-    let thumb = ensure_thumbnail(state, id).await?;
-    if !thumb.exists() {
-        return Err((StatusCode::NOT_FOUND, "素材缺少可识别的预览图".to_string()));
-    }
     let (before, context) = {
         let lib = lock(&state.lib);
         let before = lib.get(id).map_err(bad_request)?;
-        let context =
-            TagContext::from_asset(&lib, &before, TagMode::Suggest).map_err(internal_error)?;
+        let context = TagContext::from_asset(&lib, &before, mode).map_err(internal_error)?;
         (before, context)
     };
-    let config = state.current_agent_config();
+    let video = before.kind == MediaKind::Video;
+    if !video && !ensure_thumbnail(state, id).await?.is_file() {
+        return Err((StatusCode::NOT_FOUND, "素材缺少可识别的预览图".to_string()));
+    }
+    // Do not resubmit an entire video after a timeout or a concurrent edit.
     for attempt in 0..3 {
-        match propose_tags_for_asset(&config, id, &thumb, &context).await {
+        match propose_tags_for_asset(config, &before, &state.storage, &context).await {
             Ok(proposal) => return Ok((before, proposal)),
-            Err(error) if attempt < 2 && retryable_agent_error(&error.to_string()) => {
+            Err(error) if !video && attempt < 2 && retryable_agent_error(&format!("{error:#}")) => {
                 tokio::time::sleep(Duration::from_secs((attempt + 1) as u64 * 2)).await;
             }
-            Err(error) => return Err((StatusCode::BAD_GATEWAY, format!("{error:#}"))),
+            Err(error) => {
+                let detail = format!("{error:#}");
+                let code = if retryable_agent_error(&detail) {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                };
+                return Err((code, detail));
+            }
         }
     }
     Err((StatusCode::BAD_GATEWAY, "Agent 识别重试失败".into()))
@@ -997,6 +1157,7 @@ async fn upload_file(
     } else {
         check_folder_write(&headers, &state.token)?;
     }
+    check_destination(&headers, &state)?;
     let storage = state.storage.clone();
     let mut pending = storage
         .prepare_empty(&query.filename)
@@ -1026,9 +1187,8 @@ async fn upload_file(
         file.write_all(&bytes).await.map_err(internal_error)?;
         pending.meta.file_size += bytes.len() as u64;
     }
-    // write_all completes the underlying blocking write. Some SMB servers
-    // return ENOTSUP for an explicit fsync/flush, so closing the handle is the
-    // portable completion barrier here.
+    // Await the final background write before the decoder opens the file.
+    file.flush().await.map_err(internal_error)?;
     drop(file);
     if pending.meta.file_size == 0 {
         return Err(bad_request("文件为空"));
@@ -1101,6 +1261,11 @@ async fn import_local(
     .await
     .map_err(internal_error)?
     .map_err(internal_error)?;
+    if pending.meta.external_path.is_some() {
+        pending.meta.external_owner = req
+            .external_owner
+            .filter(|s| !s.is_empty() && s.len() <= 64);
+    }
     pending.meta.notes = req.notes.unwrap_or_default();
     finish_import(state, pending, folder, req.tags, req.auto_tag, None).await
 }
@@ -1126,49 +1291,31 @@ async fn finish_import(
     auto_tag: Option<bool>,
     resolved_media_url: Option<String>,
 ) -> Result<Json<IngestResponse>, (StatusCode, String)> {
+    if !lumina_media::valid_image_dimensions(&pending.meta) {
+        return Err(bad_request("图片内容无法解码，请拖入原文件或图片地址"));
+    }
     let web_clip = resolved_media_url.is_some();
     for tag in tags.into_iter().flatten() {
         pending.meta.add_tag(&tag);
     }
     let lib = state.lib.clone();
-    let (meta, duplicate) = tokio::task::spawn_blocking(move || {
-        // prepare_file already hashed its immutable copy. Only streamed uploads
-        // start with an empty hash and need another read from the share.
+    let (meta, published) = tokio::task::spawn_blocking(move || {
         if pending.meta.content_hash.is_empty() {
-            pending
-                .refresh_content_hash()
-                .context("failed to hash streamed upload")?;
+            pending.refresh_content_hash()?;
         }
-        let guard = lock(&lib);
-        if let Some(existing) = guard.find_duplicate_for_import(&pending.meta)? {
-            return Ok::<_, anyhow::Error>((None, Some(existing)));
-        }
-        if web_clip {
-            Ok((Some(pending.commit_clip(&guard, folder.as_deref())?), None))
-        } else {
-            pending.meta.folders = folder.into_iter().collect();
-            Ok((
-                Some(
-                    pending
-                        .commit(&guard)
-                        .context("failed to publish streamed upload")?,
-                ),
-                None,
-            ))
-        }
+        pending.commit_unique(&mut lock(&lib), web_clip, folder.as_deref())
     })
     .await
     .map_err(internal_error)?
     .map_err(internal_error)?;
-    if let Some(existing) = duplicate {
+    if !published {
         return Ok(Json(duplicate_response(
-            existing,
+            meta,
             resolved_media_url.unwrap_or_default(),
         )));
     }
-    let meta = meta.expect("new import must produce metadata");
-    let auto_tagging =
-        auto_tag.unwrap_or(false) && state.storage.thumbnail_path(&meta.id).is_file();
+    let auto_tagging = auto_tag.unwrap_or(false)
+        && (meta.kind == MediaKind::Video || state.storage.thumbnail_path(&meta.id).is_file());
     if auto_tagging {
         spawn_auto_tag(&state, meta.id.clone());
     }
@@ -1803,6 +1950,7 @@ async fn ingest(
     Json(req): Json<IngestRequest>,
 ) -> Result<Json<IngestResponse>, (StatusCode, String)> {
     check_auth(&headers, &state.token)?;
+    check_destination(&headers, &state)?;
 
     let candidates = match build_candidate_urls(&req.media_url, req.candidate_urls.as_deref()) {
         Ok(candidates) => candidates,
@@ -1866,14 +2014,8 @@ async fn ingest(
                 let _ = std::fs::remove_file(&staging_path);
                 storage.prepare_bytes(&preferred_name, &bytes)?
             } else {
-                let renamed = staging_path.with_file_name(&preferred_name);
-                if let Err(error) = std::fs::rename(&staging_path, &renamed) {
-                    let _ = std::fs::remove_file(&staging_path);
-                    return Err(error.into());
-                }
-                let result = storage.prepare_file(&renamed);
-                let _ = std::fs::remove_file(&renamed);
-                result?
+                let stage = StagedFile(staging_path);
+                storage.prepare_named_file(&stage.0, &preferred_name)?
             };
             lumina_media::enrich(&storage, &mut pending.meta, &pending.path);
             Ok(pending)
@@ -1937,47 +2079,16 @@ async fn ingest(
 }
 
 fn spawn_auto_tag(state: &AppState, asset_id: String) {
-    let cfg = state.current_agent_config();
-    let lib_clone = state.lib.clone();
-    let thumb_path = state.storage.thumbnail_path(&asset_id);
-    let slots = state.tagging_slots.clone();
+    let config = state.current_agent_config();
+    let state = state.clone();
     tokio::spawn(async move {
-        let Ok(_permit) = slots.acquire().await else {
-            return;
-        };
-        let context = match TagContext::for_asset(&lock(&lib_clone), &asset_id, TagMode::Automatic)
-        {
-            Ok(ctx) => ctx,
-            Err(err) => {
-                eprintln!("lumina: could not load tagging context for {asset_id}: {err:#}");
-                return;
-            }
-        };
-        let mut result = None;
-        for attempt in 0..3 {
-            match propose_tags_for_asset(&cfg, &asset_id, &thumb_path, &context).await {
-                Ok(proposal) => {
-                    result = Some(Ok(proposal));
-                    break;
-                }
-                Err(err) if attempt < 2 && retryable_agent_error(&err.to_string()) => {
-                    tokio::time::sleep(Duration::from_secs((attempt + 1) as u64 * 2)).await;
-                }
-                Err(err) => {
-                    result = Some(Err(err));
-                    break;
-                }
-            }
-        }
-        match result {
-            Some(Ok(proposal)) => {
-                let mut guard = lock(&lib_clone);
-                if let Err(err) = guard.apply_auto_tags(&proposal) {
+        match analyze_asset(&state, &asset_id, TagMode::Automatic, &config).await {
+            Ok((_, proposal)) => {
+                if let Err(err) = lock(&state.lib).apply_auto_tags(&proposal) {
                     eprintln!("lumina: auto-tag apply failed for {asset_id}: {err:#}");
                 }
             }
-            Some(Err(err)) => eprintln!("lumina: auto-tag failed for {asset_id}: {err:#}"),
-            None => eprintln!("lumina: auto-tag failed for {asset_id}: retries exhausted"),
+            Err((_, detail)) => eprintln!("lumina: auto-tag failed for {asset_id}: {detail}"),
         }
     });
 }
@@ -2194,6 +2305,20 @@ mod tests {
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer test"),
         );
+        let mut stale = headers.clone();
+        stale.insert(
+            "x-lumina-library",
+            HeaderValue::from_static("previous-root"),
+        );
+        let rejected = upload_file(
+            State(state.clone()),
+            stale,
+            Query(serde_json::from_value(json!({"filename":"stale.png", "resolved_media_url":"https://example.org/stale.png"})).unwrap()),
+            Body::empty(),
+        )
+        .await;
+        assert!(matches!(rejected, Err((StatusCode::CONFLICT, _))));
+        assert_eq!(lock(&state.lib).index.count().unwrap(), 0);
         let upload = |url: &str| {
             let query = serde_json::from_value(json!({
                 "filename": "image.svg", "folder": "undeclared", "resolved_media_url": url
@@ -2219,8 +2344,14 @@ mod tests {
     async fn auto_tagging_a_clip_preserves_tags_and_caption_without_creating_a_category() {
         let root = std::env::temp_dir().join(format!("lumina-clip-{}", Ulid::new()));
         let lib = LuminaLibrary::open(&root).unwrap();
-        let pending = lib.storage.prepare_bytes("test.jpg", b"original").unwrap();
-        std::fs::write(lib.storage.thumbnail_path(&pending.meta.id), b"preview").unwrap();
+        let png = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2,
+            8, 2, 0, 0, 0, 253, 212, 154, 115, 0, 0, 0, 16, 73, 68, 65, 84, 120, 156, 99, 252, 207,
+            0, 2, 76, 96, 146, 1, 0, 13, 29, 1, 3, 130, 201, 113, 255, 0, 0, 0, 0, 73, 69, 78, 68,
+            174, 66, 96, 130,
+        ];
+        let mut pending = lib.storage.prepare_bytes("test.png", png).unwrap();
+        lumina_media::enrich(&lib.storage, &mut pending.meta, &pending.path);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = AgentConfig {
@@ -2276,10 +2407,10 @@ mod tests {
     #[tokio::test]
     async fn recognition_writes_deletions_directly_and_no_change_does_not_consume_undo() {
         let root = std::env::temp_dir().join(format!("lumina-review-{}", Ulid::new()));
-        let lib = LuminaLibrary::open(&root).unwrap();
+        let mut lib = LuminaLibrary::open(&root).unwrap();
         let mut pending = lib.storage.prepare_bytes("asset.jpg", b"original").unwrap();
         pending.meta.tags = vec!["Pinterest".into(), "白天".into()];
-        let asset = pending.commit(&lib).unwrap();
+        let asset = pending.commit(&mut lib).unwrap();
         std::fs::write(lib.storage.thumbnail_path(&asset.id), b"preview").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = AgentConfig {
@@ -2351,7 +2482,7 @@ mod tests {
             .tags
             .extend(["暖调".into(), "白天".into(), "Pinterest".into()]);
         pending.meta.folders.push("原分类".into());
-        let item = pending.commit(&lib).unwrap();
+        let item = pending.commit(&mut lib).unwrap();
         let thumb = lib.storage.thumbnail_path(&item.id);
         std::fs::write(&thumb, b"preview").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2395,7 +2526,7 @@ mod tests {
         });
         assert_eq!(fetch_available_models(&config).await.unwrap(), ["example"]);
         let ctx = TagContext::for_asset(&lib, &item.id, TagMode::Suggest).unwrap();
-        let proposal = propose_tags_for_asset(&config, &item.id, &thumb, &ctx)
+        let proposal = propose_tags_for_asset(&config, &item, &lib.storage, &ctx)
             .await
             .unwrap();
         assert_eq!(proposal.patches[0].add_tags, ["逆光"]);
@@ -2489,6 +2620,24 @@ mod tests {
                 .iter()
                 .any(|value| value.contains("cdn.example.com/image"))
         );
+    }
+
+    #[test]
+    fn model_probe_and_save_only_reuse_keys_on_the_same_origin() {
+        let config = AgentConfig {
+            endpoint: "https://example.org/v1".into(),
+            api_key: Some("saved".into()),
+            ..Default::default()
+        };
+        let key =
+            |endpoint, supplied, clear| agent_options(&config, endpoint, None, supplied, clear).0;
+        assert_eq!(key("https://example.org/new", None, None), config.api_key);
+        assert_eq!(key("https://example.org:8443", None, None), None);
+        assert_eq!(
+            key("https://example.com", Some(" new "), None).as_deref(),
+            Some("new")
+        );
+        assert_eq!(key(&config.endpoint, Some("new"), Some(true)), None);
     }
 
     #[test]

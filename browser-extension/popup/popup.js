@@ -8,26 +8,60 @@ const DEFAULT_CONFIG = {
 
 const CONCURRENCY = 3;
 let lastSelectedFolder = DEFAULT_CONFIG.defaultFolder;
+let healthRequest = 0;
+let activeTarget;
+let pairing = false;
+const pairButton = document.getElementById("pair-btn");
+const pairStatus = document.getElementById("pair-status");
+let collecting = false;
+let stopPage = false;
+let failedItems = [];
+const connection = document.getElementById("connection");
+const pageButton = document.getElementById("collect-page-btn");
+const retryButton = document.getElementById("retry-page-btn");
+const stopButton = document.getElementById("stop-page-btn");
+const pageProgress = document.getElementById("page-progress");
 
 async function init() {
+  checkCollectorUpdate();
   const cfg = await chrome.storage.local.get(DEFAULT_CONFIG);
   document.getElementById("baseUrl").value = cfg.baseUrl || `http://127.0.0.1:${cfg.port || 41590}`;
   document.getElementById("token").value = cfg.token;
   document.getElementById("autoTag").checked = Boolean(cfg.autoTag);
-  lastSelectedFolder = typeof cfg.defaultFolder === "string" ? cfg.defaultFolder : DEFAULT_CONFIG.defaultFolder;
-  checkHealth();
-  syncFolders();
+  if (!await checkHealth()) return;
   const { videoTask } = await chrome.storage.session.get("videoTask");
-  if (videoTask && videoTask.baseUrl === cfg.baseUrl && !videoButton.disabled && !videoInput.value) {
+  if (videoTask && videoTask.baseUrl === activeTarget.baseUrl && videoTask.libraryID === activeTarget.libraryID &&
+      !videoButton.disabled && !videoInput.value) {
     videoInput.value = videoTask.url;
     await collectManual(videoTask);
   }
+}
+
+// Unpacked extensions keep the old runtime manifest until the browser reloads.
+// Only offer files already installed at this extension's own URL.
+async function checkCollectorUpdate() {
+  try {
+    const active = chrome.runtime.getManifest();
+    const response = await fetch(chrome.runtime.getURL("manifest.json"), { cache: "no-store" });
+    const disk = await response.json();
+    if (disk.name !== active.name || !/^\d+\.\d+\.\d+$/.test(disk.version)) return;
+    const previous = active.version.split(".").map(Number);
+    const change = disk.version.split(".").map((v, i) => Number(v) - previous[i]).find(Boolean);
+    if (!(change > 0)) return;
+    const button = document.getElementById("update-collector");
+    button.textContent = "更新采集器至 " + disk.version;
+    button.hidden = false;
+    button.addEventListener("click", () => {
+      if (!collecting && !pairing) chrome.runtime.reload();
+    });
+  } catch { /* Some browsers do not expose the unpacked manifest. */ }
 }
 
 function setBadge(text, state) {
   const badge = document.getElementById("status-badge");
   badge.textContent = text;
   badge.className = `badge ${state}`;
+  if (state !== "online") connection.open = true;
 }
 
 function renderFolderOptions(folders) {
@@ -39,7 +73,7 @@ function renderFolderOptions(folders) {
   select.value = lastSelectedFolder;
   if (select.selectedIndex < 0) {
     select.value = lastSelectedFolder = "";
-    chrome.storage.local.set({ defaultFolder: "" });
+    saveFolder("").catch(() => flashFeedback("分类未保存，请重试", true));
     flashFeedback("原分类已不存在，已切换为不归类");
     return false;
   }
@@ -47,27 +81,34 @@ function renderFolderOptions(folders) {
 }
 
 let folderRequest = 0;
+
+// A pending folder response must not reset the destination mid-import.
+function setCollecting(active) {
+  collecting = active;
+  if (active) healthRequest++;
+  folderRequest++;
+  for (const id of ["collect-page-btn", "collect-video-btn", "retry-page-btn", "autoTag",
+                    "baseUrl", "token", "save-btn", "pair-btn", "refresh-folders-btn", "status-badge", "update-collector"]) {
+    document.getElementById(id).disabled = active;
+  }
+  if (active) document.getElementById("defaultFolder").disabled = true;
+  else if (!pairing) checkHealth();
+}
+
 function syncFolders(showFeedback = false) {
   const request = ++folderRequest;
   const select = document.getElementById("defaultFolder");
   select.disabled = true;
   const refreshBtn = document.getElementById("refresh-folders-btn");
   refreshBtn.disabled = true;
-  chrome.runtime.sendMessage({ type: "LUMINA_LIST_FOLDERS" }, (resp) => {
+  chrome.runtime.sendMessage({ type: "LUMINA_LIST_FOLDERS", libraryID: activeTarget?.libraryID }, (resp) => {
     if (request !== folderRequest) return;
     refreshBtn.disabled = false;
-    if (chrome.runtime.lastError || !resp?.ok) {
-      if (showFeedback) {
-        const msg =
-          resp?.reason === "missing_token"
-            ? "请先填入 API Token 再同步文件夹"
-            : resp?.reason === "unauthorized"
-              ? "API Token 无效，无法同步文件夹"
-              : "未连接到 Lumina 服务，暂无法同步文件夹";
-        flashFeedback(msg, true);
-      }
+    if (chrome.runtime.lastError || !resp?.ok || resp.libraryID !== activeTarget?.libraryID) {
+      if (showFeedback || resp?.reason === "changed") flashFeedback(resp?.error || "请重新检查连接后同步分类", true);
       return;
     }
+    lastSelectedFolder = resp.folder || "";
     const folders = resp.folders || [];
     select.disabled = false;
     if (renderFolderOptions(folders) && showFeedback) {
@@ -76,24 +117,68 @@ function syncFolders(showFeedback = false) {
   });
 }
 
-function checkHealth() {
-  chrome.runtime.sendMessage({ type: "LUMINA_HEALTH" }, (resp) => {
-    if (chrome.runtime.lastError) {
-      setBadge("未连接服务", "offline");
-      return;
-    }
-    if (resp?.ok) {
-      const count = resp.data?.total_assets;
-      setBadge(typeof count === "number" ? `已连接 · ${count}` : "已连接本机", "online");
-    } else if (resp?.reason === "missing_token") {
-      setBadge("请填 Token", "warning");
-    } else if (resp?.reason === "unauthorized") {
-      setBadge("Token 无效", "offline");
+async function checkHealth(pair = false, feedback = false) {
+  const request = ++healthRequest;
+  for (const id of ["collect-video-btn", "collect-page-btn", "retry-page-btn", "defaultFolder"]) {
+    document.getElementById(id).disabled = true;
+  }
+  folderRequest++;
+  const type = pair ? "LUMINA_PAIR" : "LUMINA_HEALTH";
+  let resp;
+  try { resp = await chrome.runtime.sendMessage({ type }); } catch {}
+  if (request !== healthRequest) return false;
+  if (resp?.ok && !collecting) {
+    for (const id of ["collect-video-btn", "collect-page-btn", "retry-page-btn"]) document.getElementById(id).disabled = false;
+  }
+  if (!resp?.ok) {
+    if (pair) {
+      flashFeedback(resp?.error || "配对失败，已保留原连接。请先打开 Lumina。", true);
     } else {
-      setBadge("未连接服务", "offline");
+      const first = resp?.reason === "missing_token";
+      setBadge(first ? "待配对" : "未连接", first ? "warning" : "offline");
+      pairStatus.textContent = first ? "打开 Lumina 后配对，采集器会跟随 App 切换素材库。"
+        : resp?.reason === "pairing" ? resp.error : "请确认 Lumina 已启动且素材库可用。";
+      document.getElementById("defaultFolder").disabled = true;
     }
-  });
+    return false;
+  }
+  if (activeTarget?.libraryID !== resp.libraryID || activeTarget?.baseUrl !== resp.baseUrl) {
+    failedItems = [];
+    retryButton.hidden = true;
+    document.getElementById("defaultFolder").value = "";
+  }
+  activeTarget = resp;
+  lastSelectedFolder = resp.folder || "";
+  const count = resp.data?.total_assets;
+  const mode = resp.libraryID ? resp.mode : "固定连接";
+  setBadge(mode + (typeof count === "number" ? " · " + count.toLocaleString("zh-CN") + " 项" : " · 已连接"), "online");
+  pairStatus.textContent = resp.libraryID ? "跟随 App · " + resp.label : "使用固定连接，切换 App 素材库时保持不变。";
+  pairButton.textContent = resp.libraryID ? "重新配对" : "与 Lumina 配对";
+  if (pair) flashFeedback("已配对，跟随 App 切换素材库");
+  if (!collecting) syncFolders(feedback);
+  return true;
 }
+
+async function saveFolder(value) {
+  const id = activeTarget?.libraryID;
+  if (!id) return chrome.storage.local.set({ defaultFolder: value });
+  const { folderChoices } = await chrome.storage.local.get({ folderChoices: {} });
+  await chrome.storage.local.set({ folderChoices: { ...folderChoices, [id]: value } });
+}
+
+pairButton.addEventListener("click", async () => {
+  if (collecting || pairing) return;
+  pairing = true;
+  setCollecting(true);
+  flashFeedback("正在连接 Lumina…");
+  try {
+    if (await checkHealth(true)) document.getElementById("manual-connection").open = false;
+  } finally {
+    setCollecting(false);
+    pairing = false;
+    if (activeTarget) syncFolders();
+  }
+});
 
 function flashFeedback(message, isError = false) {
   const el = document.getElementById("save-feedback");
@@ -103,44 +188,102 @@ function flashFeedback(message, isError = false) {
   flashFeedback._timer = setTimeout(() => {
     el.textContent = "";
     el.classList.remove("error");
-  }, 2600);
+  }, isError ? 7000 : 2800);
 }
 
 document.getElementById("defaultFolder").addEventListener("change", async (e) => {
   const value = e.target.value;
-  lastSelectedFolder = value;
-  await chrome.storage.local.set({ defaultFolder: value });
-  flashFeedback(value ? `默认归类：${value}` : "已设为不归类");
+  try {
+    await saveFolder(value);
+    lastSelectedFolder = value;
+    flashFeedback(value ? "默认归类：" + value : "已设为不归类");
+  } catch {
+    e.target.value = lastSelectedFolder;
+    flashFeedback("分类未保存，请重试", true);
+  }
+});
+
+document.getElementById("status-badge").addEventListener("click", () => {
+  checkHealth(false, true);
+});
+
+document.getElementById("autoTag").addEventListener("change", async event => {
+  const autoTag = event.target.checked;
+  try {
+    await chrome.storage.local.set({ autoTag });
+    flashFeedback(autoTag ? "已开启自动打标签" : "已关闭自动打标签");
+  } catch {
+    event.target.checked = !autoTag;
+    flashFeedback("自动打标签设置未保存，请重试", true);
+  }
 });
 
 document.getElementById("refresh-folders-btn").addEventListener("click", () => {
-  syncFolders(true);
+  checkHealth(false, true);
 });
 
-document.getElementById("save-btn").addEventListener("click", async () => {
-  const rawBaseUrl = document.getElementById("baseUrl").value.trim().replace(/\/$/, "");
+document.getElementById("token").addEventListener("paste", async event => {
+  const text = event.clipboardData?.getData("text/plain").trim();
+  const prefix = "lumina-connection:";
+  if (!text?.startsWith(prefix)) return;
+  event.preventDefault();
+  if (collecting || pairing) return;
+  try {
+    const bytes = Uint8Array.from(atob(text.slice(prefix.length)), c => c.charCodeAt(0));
+    const { baseUrl, token } = JSON.parse(new TextDecoder().decode(bytes));
+    if (typeof baseUrl !== "string" || typeof token !== "string" || !token.trim()) throw new Error();
+    await saveConnection(baseUrl, token.trim());
+  } catch {
+    flashFeedback("连接信息不完整，请从 Lumina 重新复制", true);
+  }
+});
+
+document.getElementById("save-btn").addEventListener("click", () =>
+  saveConnection(document.getElementById("baseUrl").value.trim(), document.getElementById("token").value.trim()));
+
+async function saveConnection(rawBaseUrl, token) {
+  if (collecting || pairing) return;
+  if (!token) return flashFeedback("固定连接需要该服务的 API Token", true);
   let parsed;
   try {
     parsed = new URL(rawBaseUrl);
-    if (!/^https?:$/.test(parsed.protocol)) throw new Error();
+    if (!/^https?:$/.test(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) throw new Error();
   } catch {
-    flashFeedback("服务地址必须是 http 或 https 地址", true);
+    connection.open = true;
+    flashFeedback("请填写 HTTP 或 HTTPS 服务地址，不含账号、密码或查询参数", true);
     return;
   }
-  const token = document.getElementById("token").value.trim();
+  const baseUrl = parsed.toString().replace(/\/$/, "");
   const autoTag = document.getElementById("autoTag").checked;
-
-  await chrome.storage.local.set({
-    baseUrl: parsed.toString().replace(/\/$/, ""),
-    host: parsed.hostname,
-    port: parsed.port ? Number(parsed.port) : (parsed.protocol === "https:" ? 443 : 80),
-    token,
-    autoTag,
-  });
-  flashFeedback(token ? "设置已保存" : "已保存（请填入 Token 才能采集）", !token);
-  checkHealth();
-  syncFolders();
-});
+  pairing = true;
+  healthRequest++;
+  setCollecting(true);
+  flashFeedback("正在验证连接…");
+  try {
+    const response = await fetch(baseUrl + "/api/v1/health", {
+      headers: { Authorization: "Bearer " + token }, redirect: "error", credentials: "omit",
+      signal: AbortSignal.timeout(8000),
+    });
+    const data = response.ok && await response.json();
+    if (!data.ok || data.service !== "lumina-server") throw new Error();
+    const previous = await chrome.storage.local.get(DEFAULT_CONFIG);
+    await chrome.storage.local.set({
+      baseUrl, host: parsed.hostname,
+      port: parsed.port ? Number(parsed.port) : (parsed.protocol === "https:" ? 443 : 80),
+      token, autoTag, followApp: false, pairedID: "",
+      defaultFolder: previous.baseUrl === baseUrl && previous.token === token ? previous.defaultFolder : "",
+    });
+    document.getElementById("baseUrl").value = baseUrl;
+    document.getElementById("token").value = token;
+    connection.open = false;
+    flashFeedback("已验证并使用固定连接");
+  } catch {
+    flashFeedback("固定连接验证或保存失败，已保留原连接。", true);
+  } finally {
+    pairing = false;
+    setCollecting(false);
+  }
+}
 
 function setVideoResult(message, isError = false) {
   const el = document.getElementById("video-url-result");
@@ -260,15 +403,7 @@ async function resolveManualMediaItems(inputUrl, tab, retryOriginal = false) {
     addManualItem(items, seen, item, page);
   }
 
-  const network = pageMedia?.ok && pageMedia.found
-    ? (pageMedia.urls || [])
-    : tab?.id && samePageAddress(inputUrl.href, tab.url || "")
-      ? await new Promise(resolve => {
-        chrome.runtime.sendMessage({ type: "LUMINA_NETWORK_MEDIA", tabId: tab.id }, response => {
-          resolve(chrome.runtime.lastError || !response?.ok ? [] : response.urls || []);
-        });
-      })
-      : [];
+  const network = pageMedia?.ok && pageMedia.found ? pageMedia.urls || [] : [];
   for (const url of network) {
     addManualItem(items, seen, { media_url: url, candidate_urls: [url] }, page);
   }
@@ -306,7 +441,7 @@ async function followVideo(task) {
   let delay = 1000;
   while (true) {
     const response = await chrome.runtime.sendMessage({
-      type: "LUMINA_VIDEO_STATUS", id: task.id, baseUrl: task.baseUrl,
+      type: "LUMINA_VIDEO_STATUS", id: task.id, baseUrl: task.baseUrl, libraryID: task.libraryID,
     }).catch(() => ({ ok: false, reason: "offline" }));
     if (!response?.ok) {
       if (response?.reason === "http_404") await forgetTask(task);
@@ -344,13 +479,11 @@ function showSavedVideo(data) {
   setVideoResult(data.status === "duplicate" ? "已跳过重复视频，素材库中已有同一文件"
     : "视频已保存 · " + data.width + " × " + data.height);
   videoInput.value = "";
-  checkHealth();
-  syncFolders();
 }
 
 async function collectManual(resume = null) {
+  if (collecting) return;
   const input = videoInput;
-  const button = videoButton;
   const rawUrl = input.value.trim();
   if (!rawUrl) {
     setVideoResult("请先粘贴图片、视频直链或平台分享链接", true);
@@ -368,7 +501,7 @@ async function collectManual(resume = null) {
     return;
   }
 
-  button.disabled = true;
+  setCollecting(true);
   input.readOnly = true;
   const isPost = globalThis.__LuminaMedia.parseXStatusAddress(videoUrl);
   setVideoResult(isPost ? "正在读取 X 帖子，请保持弹窗打开…" : "正在解析并保存图片/视频...");
@@ -386,7 +519,7 @@ async function collectManual(resume = null) {
       let task = resume;
       let reason = "请更新 Lumina App 至 0.2.0 或更高版本";
       if (!task) {
-        const start = await chrome.runtime.sendMessage({ type: "LUMINA_VIDEO_START", url: videoUrl.href });
+        const start = await chrome.runtime.sendMessage({ type: "LUMINA_VIDEO_START", libraryID: activeTarget?.libraryID, url: videoUrl.href });
         if (start?.ok) task = start.task;
         else if (start?.reason === "uncertain") return setVideoResult(start.error);
         else if (start?.reason !== "http_404") throw new Error(start?.error || "无法启动视频任务");
@@ -399,8 +532,8 @@ async function collectManual(resume = null) {
         }
         failedTask = task;
         reason = result.error;
-        const cfg = await chrome.storage.local.get(DEFAULT_CONFIG);
-        if (cfg.baseUrl !== task.baseUrl || cfg.defaultFolder !== task.folder || /2 GiB|入库|写入|空间/.test(reason)) throw new Error(reason);
+        if (activeTarget?.baseUrl !== task.baseUrl || activeTarget?.libraryID !== task.libraryID ||
+            lastSelectedFolder !== task.folder || /2 GiB|入库|写入|空间/.test(reason)) throw new Error(reason);
       }
       videoProgress.hidden = true;
       setVideoResult("正在从原页查找视频，请保持弹窗打开…");
@@ -420,6 +553,9 @@ async function collectManual(resume = null) {
       }
     }
     if (!items.length) throw new Error("没有找到可采集的图片或视频");
+    videoProgress.hidden = false;
+    videoProgress.max = 100;
+    videoProgress.value = 0;
     setVideoResult(`正在保存 0/${items.length} 个素材…`);
     let saved = 0;
     let duplicate = 0;
@@ -430,9 +566,10 @@ async function collectManual(resume = null) {
     async function worker() {
       while (cursor < items.length) {
         const index = cursor++;
-        const response = await chrome.runtime.sendMessage({ type: "LUMINA_INGEST", payload: items[index] })
+        const response = await chrome.runtime.sendMessage({ type: "LUMINA_INGEST", libraryID: activeTarget?.libraryID, payload: items[index] })
           .catch(error => ({ ok: false, error: error.message }));
         completed += 1;
+        videoProgress.value = completed * 100 / items.length;
         if (response?.ok) {
           if (response.data?.status === "duplicate") duplicate += 1;
           else saved += 1;
@@ -457,8 +594,6 @@ async function collectManual(resume = null) {
     }
     if (!unconfirmed && (!failures.length || saved > 0 || duplicate > 0)) {
       input.value = "";
-      checkHealth();
-      syncFolders();
     }
   } catch (error) {
     setVideoResult(`素材保存失败：${explainManualMediaError(error.message)}`, true);
@@ -466,13 +601,14 @@ async function collectManual(resume = null) {
     if (failedTask) await forgetTask(failedTask).catch(() => {});
     videoProgress.hidden = true;
     input.readOnly = false;
-    button.disabled = false;
+    setCollecting(false);
   }
 }
 
 videoButton.addEventListener("click", () => collectManual());
 
 document.getElementById("video-url").addEventListener("keydown", (event) => {
+  if (event.isComposing) return;
   if (event.key === "Enter") {
     event.preventDefault();
     document.getElementById("collect-video-btn").click();
@@ -496,89 +632,76 @@ async function scanActiveTabImages(tabId) {
   return scan();
 }
 
-document.getElementById("collect-page-btn").addEventListener("click", async () => {
-  const btn = document.getElementById("collect-page-btn");
-  const resultEl = document.getElementById("collect-result");
+pageButton.addEventListener("click", () => collectPage());
+retryButton.addEventListener("click", () => collectPage(failedItems));
+stopButton.addEventListener("click", () => {
+  stopPage = true;
+  stopButton.disabled = true;
+  document.getElementById("collect-result").textContent = "正在完成已提交的素材…";
+});
 
-  btn.disabled = true;
-  resultEl.textContent = "正在扫描页面图片和视频...";
-
+async function collectPage(retry = null) {
+  if (collecting) return;
+  const result = document.getElementById("collect-result");
+  setCollecting(true);
+  stopPage = false;
+  failedItems = [];
+  retryButton.hidden = true;
+  stopButton.disabled = false;
+  stopButton.hidden = false;
+  pageProgress.hidden = false;
+  pageProgress.removeAttribute("value");
+  result.classList.remove("error");
+  result.textContent = retry ? "准备重试失败项…" : "正在扫描当前页面，请保持弹窗打开…";
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    const resp = tab?.id && await scanActiveTabImages(tab.id);
-    if (!resp?.ok) {
-      resultEl.textContent = "当前页面暂不支持采集，请刷新网页后重试";
-      return;
-    }
-    const items = resp.items || [];
-    const isPinterestPage = /(^|\.)pinterest\./i.test(tab?.url || "");
-    const network = isPinterestPage ? [] : await new Promise(resolve => {
-      chrome.runtime.sendMessage({ type: "LUMINA_NETWORK_MEDIA", tabId: tab?.id }, response => {
-        resolve(chrome.runtime.lastError || !response?.ok ? [] : response.urls || []);
-      });
-    });
-    const page = {
-      source_url: tab?.url || "",
-      page_url: tab?.url || "",
-      page_title: tab?.title || "",
-    };
-    const seen = new Set(items.map(item => item.media_url));
-    for (const url of network) {
-      if (!url || seen.has(url)) continue;
-      seen.add(url);
-      items.push({ media_url: url, candidate_urls: [url], ...page });
+    let items = retry;
+    if (!items) {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      const resp = tab?.id && await scanActiveTabImages(tab.id);
+      if (!resp?.ok) throw new Error("当前页面暂不支持采集，请刷新网页后重试");
+      items = resp.items || [];
     }
     if (!items.length) {
-      resultEl.textContent = "未检测到可采集的高清素材（会自动升级为原图）";
+      result.textContent = "未检测到高清素材，可粘贴图片或视频地址单独采集。";
       return;
     }
-
-    let okCount = 0;
-    let skippedCount = 0;
-    let failedCount = 0;
-    let doneCount = 0;
-    const errorCounts = new Map();
-    let cursor = 0;
-
+    let saved = 0, duplicates = 0, uncertain = 0, cursor = 0, done = 0;
+    let firstError = "";
+    pageProgress.max = items.length;
+    pageProgress.value = 0;
+    const summary = () => "新增 " + saved + " · 重复 " + duplicates + " · 失败 " + failedItems.length
+      + (uncertain ? " · 待核对 " + uncertain : "");
     async function worker() {
-      while (cursor < items.length) {
-        const item = items[cursor];
-        cursor += 1;
-        const res = await chrome.runtime.sendMessage({ type: "LUMINA_INGEST", payload: item })
-          .catch(error => ({ ok: false, error: error.message }));
-        doneCount += 1;
+      while (!stopPage && cursor < items.length) {
+        const item = items[cursor++];
+        const res = await chrome.runtime.sendMessage({ type: "LUMINA_INGEST", libraryID: activeTarget?.libraryID, payload: item })
+          .catch(() => ({ reason: "uncertain" }));
         if (res?.ok) {
-          if (res.data?.status === "duplicate") skippedCount += 1;
-          else okCount += 1;
+          if (res.data?.status === "duplicate") duplicates++;
+          else saved++;
+        } else if (!res || res.reason === "uncertain") {
+          uncertain++;
         } else {
-          failedCount += 1;
-          const reason = res?.error || "未知错误";
-          errorCounts.set(reason, (errorCounts.get(reason) || 0) + 1);
+          failedItems.push(item);
+          firstError ||= explainManualMediaError(res.error);
         }
-        resultEl.textContent = `正在导入 ${doneCount} / ${items.length}（新增 ${okCount}，重复 ${skippedCount}，失败 ${failedCount}）...`;
+        pageProgress.value = ++done;
+        result.textContent = (stopPage ? "正在停止 " : "正在采集 ") + done + " / " + items.length + " · " + summary();
       }
     }
-
-    await Promise.all(
-      Array.from({ length: Math.min(CONCURRENCY, items.length) }, () => worker())
-    );
-
-    if (okCount + skippedCount === items.length) {
-      resultEl.textContent = skippedCount
-        ? `采集完成：新增 ${okCount} 个素材，跳过重复 ${skippedCount} 个`
-        : `采集完成：成功导入 ${okCount} / ${items.length} 个素材`;
-    } else {
-      const [reason, count] = [...errorCounts.entries()][0] || ["未知错误", failedCount];
-      const suffix = failedCount > count ? `，另有 ${failedCount - count} 个其他错误` : "";
-      resultEl.textContent = `完成：新增 ${okCount}，重复 ${skippedCount}，失败 ${failedCount}（${reason}${count > 1 ? ` ×${count}` : ""}${suffix}）`;
-    }
-    checkHealth();
-    syncFolders();
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, items.length) }, worker));
+    result.textContent = (done < items.length ? "已停止，剩余 " + (items.length - done) + " 项未处理" : "已完成")
+      + " · " + summary() + (uncertain ? "。请先在 App 核对未确认项。" : "") + (firstError ? "　" + firstError : "");
+    result.classList.toggle("error", Boolean(firstError));
+    retryButton.textContent = "仅重试 " + failedItems.length + " 个失败项";
+    retryButton.hidden = !failedItems.length;
   } catch (error) {
-    resultEl.textContent = "采集失败：" + error.message;
+    result.textContent = "采集失败 · " + error.message;
+    result.classList.add("error");
   } finally {
-    btn.disabled = false;
+    setCollecting(false);
+    stopButton.hidden = pageProgress.hidden = true;
   }
-});
+}
 
 init();

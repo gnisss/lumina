@@ -26,6 +26,27 @@ fn decode_oriented(path: &Path) -> Result<DynamicImage> {
     Ok(img)
 }
 
+/// Other formats may require a platform decoder unavailable on this host.
+pub fn valid_image_dimensions(meta: &AssetMetadata) -> bool {
+    !matches!(
+        meta.ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tiff" | "tif"
+    ) || (meta.width != 0 && meta.height != 0)
+}
+
+/// A cold client needs just the preview. Do not re-probe, cluster colors or
+/// generate a full sprite when the source metadata already exists.
+pub fn preview(source: &Path, meta: &AssetMetadata, out: &Path) -> Result<()> {
+    match meta.kind {
+        MediaKind::Video => video::extract_keyframe(source, out, meta.duration_ms),
+        MediaKind::Image | MediaKind::AnimatedImage => match decode_oriented(source) {
+            Ok(img) => save_jpeg_thumbnail(&img, out),
+            Err(_) => sips_thumbnail(source, out).map(|_| ()),
+        },
+        _ => anyhow::bail!("不支持的预览格式"),
+    }
+}
+
 /// Enriches a newly imported asset with dimensions, thumbnail, dominant colors, or video
 /// metadata + scrub sprite. Never fails hard: every step is best-effort and problems are
 /// returned as human-readable warnings so a single bad file cannot block an import.
@@ -53,12 +74,7 @@ pub fn process_asset(
                 Ok((w, h)) => {
                     meta.width = w;
                     meta.height = h;
-                    if let Ok(img) = image::open(thumb_path) {
-                        meta.visual_hash = visual_hash(&img);
-                    }
-                    if let Ok(swatches) = color::extract_dominant_colors(thumb_path, TOP_COLORS) {
-                        meta.colors = swatches;
-                    }
+                    analyze_preview(meta, thumb_path);
                 }
                 Err(sips_err) => warnings.push(format!("decode: {decode_err}; sips: {sips_err:#}")),
             },
@@ -84,18 +100,18 @@ pub fn process_asset(
             ) {
                 warnings.push(format!("sprite: {e:#}"));
             }
-            if thumb_path.exists()
-                && let Ok(swatches) = color::extract_dominant_colors(thumb_path, TOP_COLORS)
-            {
-                meta.colors = swatches;
-            }
-            if let Ok(img) = image::open(thumb_path) {
-                meta.visual_hash = visual_hash(&img);
-            }
+            analyze_preview(meta, thumb_path);
         }
         MediaKind::Other => {}
     }
     warnings
+}
+
+fn analyze_preview(meta: &mut AssetMetadata, path: &Path) {
+    if let Ok(img) = image::open(path) {
+        meta.colors = color::dominant_colors(&img, TOP_COLORS);
+        meta.visual_hash = visual_hash(&img);
+    }
 }
 
 /// Computes a compact average hash. It is intentionally dimension-independent

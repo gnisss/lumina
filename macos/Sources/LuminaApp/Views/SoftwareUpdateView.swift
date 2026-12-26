@@ -22,7 +22,7 @@ struct UpdateBanner: View {
                     Spacer()
                     Button("查看详情") { store.openUpdates() }.buttonStyle(.borderless)
                     Button("更新并重启") { updater.install(store: store) }
-                        .buttonStyle(.glassProminent).disabled(updater.busy)
+                        .buttonStyle(.borderedProminent).disabled(updater.busy)
                     Button { updater.dismissed = update.version } label: { Image(systemName: "xmark") }
                         .buttonStyle(.plain).accessibilityLabel("稍后提醒")
                 }
@@ -94,7 +94,7 @@ struct SoftwareUpdateView: View {
                             dismiss()
                             updater.install(store: store)
                         }
-                            .buttonStyle(.glassProminent).disabled(updater.busy)
+                            .buttonStyle(.borderedProminent).disabled(updater.busy)
                     }
                 }
             }

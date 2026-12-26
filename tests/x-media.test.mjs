@@ -228,3 +228,84 @@ test("progress reconnects to the same task and a lost POST response is not retri
   assert.equal(reads, 2);
   assert.equal(session.videoTask, undefined);
 });
+
+test("page scan preserves originals behind placeholders and suppresses icons and stale requests", async () => {
+  globalThis.window = globalThis;
+  globalThis.location = new URL("https://example.org/");
+  await import("../browser-extension/src/site_adapters.js");
+  const img = (name, size, original) => ({
+    tagName: "IMG", src: location + name, naturalWidth: size, naturalHeight: size,
+    getAttribute: key => key === "data-original" ? original : null,
+  });
+  const full = location + "full.jpg";
+  const images = [img("icon.png", 24), img("placeholder.png", 1, full), img("photo.jpg", 1080)];
+  globalThis.document = { baseURI: location.href, images, querySelectorAll: () => images };
+  const adapters = globalThis.__LuminaAdapters;
+  assert.deepEqual(adapters.collectPageMedia().map(x => x.candidates[0]), [full, location + "photo.jpg"]);
+  const entry = (name, startTime) => ({ name: location + name, startTime, initiatorType: "fetch" });
+  assert.deepEqual(adapters.resourceMedia([entry("old.mp4", 1), entry("part.ts", 20),
+    entry("icon.png", 22), entry("asset.mp4", 30)], 10), [location + "asset.mp4"]);
+  assert.doesNotThrow(() => media.mediaCandidateQualityScore(location + "%FF.jpg"));
+});
+
+test("page scan refreshes decoded media and resolves nested roots in document order", async () => {
+  globalThis.window = globalThis;
+  globalThis.location = new URL("https://example.org/");
+  await import("../browser-extension/src/site_adapters.js");
+  const img = (src, srcset) => ({ tagName: "IMG", src, getAttribute: name => name === "srcset" ? srcset : null });
+  const lazy = img(location + "asset/123");
+  const root = (...children) => ({ baseURI: location + "frame/", querySelectorAll: () => children });
+  globalThis.document = root(lazy,
+    { tagName: "IFRAME", get contentDocument() { throw Error("unavailable"); } },
+    { shadowRoot: root(img(location + "shadow.jpg")) },
+    { tagName: "IFRAME", contentDocument: root(img("", "small.jpg 100w, full.jpg 1500w")) });
+  document.baseURI = location.href;
+  const scan = () => __LuminaAdapters.collectPageMedia().map(item => item.candidates[0]);
+  const nested = [location + "shadow.jpg", location + "frame/full.jpg"];
+  assert.deepEqual(scan(), nested);
+  lazy.naturalWidth = lazy.naturalHeight = 800;
+  assert.deepEqual(scan(), [lazy.src, ...nested]);
+});
+
+test("Pinterest uses the original, deduplicates pages and stops at the board count", async () => {
+  const location = new URL("https://www.pinterest.com/example/board/");
+  const pin = id => ({ type: "pin", id, images: { "236x": { url: "https://i.pinimg.com/236x/" + id + ".jpg" } } });
+  const calls = [];
+  const board = { initialReduxState: {
+    boards: { 42: { pin_count: 3 } },
+    pins: { 1: pin("1") },
+    resources: { BoardFeedResource: {
+      '[["board_id","42"],["add_vase",true]]': { data: [pin("1")], nextBookmark: "two" },
+    } },
+  } };
+  const script = { textContent: JSON.stringify(board) };
+  const document = { baseURI: location.href, querySelector: () => script, querySelectorAll: () => [script],
+    documentElement: { innerHTML: "boardId=123456789012" } };
+  const context = { URL, document, location, __LuminaMedia: media, fetch: async url => {
+    const options = JSON.parse(new URL(url, location).searchParams.get("data")).options;
+    calls.push(options);
+    const data = options.bookmarks ? [pin("1"), pin("2"), pin("3"), pin("4")] : [pin("1")];
+    return { ok: true, json: async () => ({ resource_response: { data, bookmark: "two" } }) };
+  } };
+  context.window = context;
+  vm.runInNewContext(readFileSync("browser-extension/src/site_adapters.js", "utf8"), context);
+  const api = context.__LuminaAdapters;
+  const originals = [1, 2, 3].map(id => "https://i.pinimg.com/originals/" + id + ".jpg");
+  assert.deepEqual(Array.from(await api.collectPinterestPageItems(), x => x.media_url), originals);
+  assert.equal(api.completePinterestBoard(), null);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].add_vase, undefined);
+  assert.deepEqual(Array.from(await api.collectPinterestBoardFeedById(location.href, 3), x => x.media_url), originals);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1].add_vase, true);
+  assert.deepEqual(Array.from(api.extractEmbeddedMediaUrls()), [pin("1").images["236x"].url]);
+  const feed = Object.values(board.initialReduxState.resources.BoardFeedResource)[0];
+  feed.nextBookmark = "";
+  feed.data = originals.map((url, i) => ({ ...pin(String(i + 1)), images: { orig: { url } } }));
+  script.textContent = JSON.stringify(board);
+  assert.deepEqual(api.completePinterestBoard(), await api.collectPinterestPageItems());
+  assert.equal(api.completePinterestBoard().length, 3);
+  feed.data[1].id = "1";
+  script.textContent = JSON.stringify(board);
+  assert.equal(api.completePinterestBoard(), null);
+});

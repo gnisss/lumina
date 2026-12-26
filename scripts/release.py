@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import zipfile
 from pathlib import Path
 
 from privacy import artifact, git, history, require
@@ -42,6 +43,14 @@ def main():
     require(expected[image.name]["digest"] == digest[image.name]
             and expected[image.name]["size"] == image.stat().st_size
             and expected[sig.name]["size"] == sig.stat().st_size == 64, "清单与签名文件不匹配")
+    subprocess.run(["swift", "scripts/verify-update.swift", str(image), str(sig)], check=True)
+    prefix = package.stem + "/"
+    with zipfile.ZipFile(package) as archive:
+        files_in_zip = [name for name in archive.namelist() if not name.endswith("/")]
+        sources = {prefix + p.relative_to("browser-extension").as_posix(): p
+                   for p in map(Path, git("ls-files", "browser-extension").decode().splitlines())}
+        require(sorted(files_in_zip) == sorted(sources) and all(
+            archive.read(name) == path.read_bytes() for name, path in sources.items()), "插件包与当前提交不一致")
     gh("release", "create", tag, "--draft", "--verify-tag", "--target", head,
        "--title", "Lumina " + tag, "--notes", meta.get("body") or "", *map(str, files))
     result = json.loads(gh("release", "view", tag, "--json", "assets,isDraft,targetCommitish"))

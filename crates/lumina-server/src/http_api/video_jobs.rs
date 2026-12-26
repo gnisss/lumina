@@ -149,6 +149,7 @@ pub(super) async fn start(
     Json(req): Json<Request>,
 ) -> ResponseJson {
     check_auth(&headers, &state.token)?;
+    check_destination(&headers, &state)?;
     let url = Url::parse(&req.url).map_err(bad_request)?;
     let site = platform(&url)
         .filter(|_| req.url.len() <= 4096)
@@ -205,6 +206,7 @@ pub(super) async fn status(
     Path(id): Path<String>,
 ) -> ResponseJson {
     check_auth(&headers, &state.token)?;
+    check_destination(&headers, &state)?;
     state
         .videos
         .0
@@ -257,7 +259,7 @@ async fn run(
             bail!("视频为空或超过 2 GiB");
         }
         let hash = lumina_core::storage::sha256_file(&video)?;
-        if let Some(meta) = lock(&lib).cached_duplicate(&hash) {
+        if let Some(meta) = lock(&lib).find_duplicate_by_hash(&hash, None)? {
             return Ok(Err(meta));
         }
         // Probe and create previews from the private local file. The NAS receives

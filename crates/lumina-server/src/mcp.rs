@@ -171,12 +171,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "get_asset",
-            "description": "获取单个素材的完整元数据、本地原文件路径、缩略图与视频雪碧图路径",
+            "description": "通过素材 ID 或 Lumina 的复制素材链接获取元数据、原文件路径、缩略图和视频雪碧图路径。支持多行链接。",
             "inputSchema": {
                 "type": "object",
                 "required": ["asset_id"],
                 "properties": {
-                    "asset_id": { "type": "string" }
+                    "asset_id": { "type": "string", "description": "素材 ID、lumina://asset/<ID>，或多条链接，每行一条" }
                 }
             }
         },
@@ -285,22 +285,48 @@ fn dispatch_tool(
             Ok(json!({ "count": items.len(), "items": items }))
         }
         "get_asset" => {
-            let id = args
+            let raw = args
                 .get("asset_id")
                 .and_then(Value::as_str)
                 .context("missing asset_id")?;
+            let ids: Vec<_> = raw
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.strip_prefix("lumina://asset/").unwrap_or(s))
+                .take(MAX_MCP_SEARCH_LIMIT + 1)
+                .collect();
+            if ids.is_empty() || ids.len() > MAX_MCP_SEARCH_LIMIT {
+                bail!("请提供 1 到 {MAX_MCP_SEARCH_LIMIT} 条素材链接或 ID");
+            }
+            for id in &ids {
+                validate_asset_id(id)?;
+            }
             let guard = lock(lib);
-            let meta = guard.get(id)?;
-            let file_path = guard.storage.original_path(&meta);
-            let thumb_path = guard.storage.thumbnail_path(id);
-            let sprite_path = guard.storage.sprite_path(id);
-            Ok(json!({
-                "metadata": meta,
-                "file_path": file_path,
-                "file_exists": file_path.exists(),
-                "thumbnail_path": thumb_path.exists().then_some(thumb_path),
-                "sprite_path": sprite_path.exists().then_some(sprite_path),
-            }))
+            let read = |id: &str| -> Result<Value> {
+                let meta = guard.get(id)?;
+                let file_path = guard.storage.original_path(&meta);
+                let thumb_path = guard.storage.thumbnail_path(id);
+                let sprite_path = guard.storage.sprite_path(id);
+                Ok(json!({
+                    "metadata": meta,
+                    "file_path": file_path,
+                    "file_exists": file_path.exists(),
+                    "thumbnail_path": thumb_path.exists().then_some(thumb_path),
+                    "sprite_path": sprite_path.exists().then_some(sprite_path),
+                }))
+            };
+            if ids.len() == 1 {
+                return read(ids[0]);
+            }
+            let items: Vec<_> = ids
+                .iter()
+                .map(|id| {
+                    read(id)
+                        .unwrap_or_else(|_| json!({"asset_id":id, "error":"当前库无法读取该素材"}))
+                })
+                .collect();
+            Ok(json!({"count": items.len(), "items": items}))
         }
         "list_folders" => {
             let mut guard = lock(lib);
@@ -422,6 +448,13 @@ mod tests {
         };
 
         let mut pending = ProposalStore::default();
+        let link = format!("lumina://asset/{asset_id}");
+        let mut get =
+            |s: &str| dispatch_tool("get_asset", &json!({"asset_id":s}), &lib, &mut pending);
+        assert_eq!(get(&link).unwrap(), get(&asset_id).unwrap());
+        let batch = get(&format!("{link}\n{link}")).unwrap();
+        assert_eq!(batch["items"][1]["metadata"]["id"], asset_id);
+        assert!(get("lumina://asset/../../outside").is_err());
         let bad = dispatch_tool(
             "search_assets",
             &json!({ "min_rating": "high" }),
