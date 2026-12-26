@@ -57,10 +57,10 @@ fn clip(text: &str, length: usize) -> String {
 }
 
 fn public_error(err: &anyhow::Error) -> String {
-    if let Some(io) = err.downcast_ref::<io::Error>() {
-        if io.kind() == io::ErrorKind::PermissionDenied {
-            return "访问被 macOS 拒绝。请打开 Lumina 并连接同一素材库，确认已允许访问网络宗卷，再重试。".into();
-        }
+    if let Some(io) = err.downcast_ref::<io::Error>()
+        && io.kind() == io::ErrorKind::PermissionDenied
+    {
+        return "访问被 macOS 拒绝。请打开 Lumina 并连接同一素材库，确认已允许访问网络宗卷，再重试。".into();
     }
     let message = err.to_string();
     if message.contains("/Volumes/") || message.contains("/Users/") {

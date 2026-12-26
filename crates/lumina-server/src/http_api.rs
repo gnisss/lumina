@@ -1041,6 +1041,7 @@ async fn recognize_asset(
     Json(request): Json<RecognitionRequest>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     check_folder_write(&headers, &state.token)?;
+    check_destination(&headers, &state)?;
     if request.batch_id.trim().is_empty() || request.batch_id.len() > 64 {
         return Err(bad_request("无效的批次标识"));
     }
@@ -1102,12 +1103,19 @@ async fn analyze_asset(
     for attempt in 0..3 {
         match propose_tags_for_asset(config, &before, &state.storage, &context).await {
             Ok(proposal) => return Ok((before, proposal)),
-            Err(error) if !video && attempt < 2 && retryable_agent_error(&format!("{error:#}")) => {
+            Err(error) if error.is::<lumina_agent::tagger::RateLimit>() => {
+                // The client pauses the entire batch, including items not yet submitted.
+                let limit = error
+                    .downcast_ref::<lumina_agent::tagger::RateLimit>()
+                    .unwrap();
+                return Err((StatusCode::TOO_MANY_REQUESTS, json!(limit).to_string()));
+            }
+            Err(error) if !video && attempt < 2 && retryable_agent_error(&error) => {
                 tokio::time::sleep(Duration::from_secs((attempt + 1) as u64 * 2)).await;
             }
             Err(error) => {
                 let detail = format!("{error:#}");
-                let code = if retryable_agent_error(&detail) {
+                let code = if retryable_agent_error(&error) {
                     StatusCode::SERVICE_UNAVAILABLE
                 } else {
                     StatusCode::UNPROCESSABLE_ENTITY
@@ -1119,19 +1127,25 @@ async fn analyze_asset(
     Err((StatusCode::BAD_GATEWAY, "Agent 识别重试失败".into()))
 }
 
-fn retryable_agent_error(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    let transient = lower.contains("http 408")
+fn retryable_agent_error(error: &anyhow::Error) -> bool {
+    let lower = format!("{error:#}").to_ascii_lowercase();
+    if error.is::<lumina_agent::tagger::RateLimit>() || lower.contains("certificate") {
+        return false;
+    }
+    if let Some(e) = error.downcast_ref::<reqwest::Error>()
+        && (e.is_connect() || e.is_timeout() || e.is_body())
+    {
+        return true;
+    }
+    lower.contains("http 408")
         || lower.contains("http 409")
         || lower.contains("http 425")
-        || lower.contains("http 429")
         || (500..=599).any(|code| lower.contains(&format!("http {code}")))
         || lower.contains("timed out")
         || lower.contains("timeout")
         || lower.contains("connection reset")
-        || lower.contains("temporarily unavailable");
-    transient
-        && !(lower.contains("quota") || lower.contains("billing") || lower.contains("exceeded"))
+        || lower.contains("tls handshake eof")
+        || lower.contains("temporarily unavailable")
 }
 
 fn bad_request(error: impl std::fmt::Display) -> (StatusCode, String) {
@@ -2463,6 +2477,77 @@ mod tests {
         assert_eq!(asset.ai_caption, "远山");
         assert!(asset.folders.is_empty());
         assert!(lock(&state.lib).list_folders().unwrap().is_empty());
+        agent.abort();
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_throttle_reaches_batch_without_resubmitting_the_asset() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = std::env::temp_dir().join(format!("lumina-limit-{}", Ulid::new()));
+        let mut lib = LuminaLibrary::open(&root).unwrap();
+        let asset = lib
+            .storage
+            .prepare_bytes("asset.jpg", b"test")
+            .unwrap()
+            .commit(&mut lib)
+            .unwrap();
+        std::fs::write(lib.storage.thumbnail_path(&asset.id), b"preview").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = AgentConfig {
+            endpoint: format!("http://{}/v1", listener.local_addr().unwrap()),
+            ..Default::default()
+        };
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let agent = tokio::spawn(async move {
+            let app = Router::new().route("/v1/chat/completions", post(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async {
+                    (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "18")],
+                     Json(json!({"error":{"message":"You exceeded your current quota, check billing.",
+                         "details":[{"retryDelay":"5s"}]}})))
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let storage = lib.storage.clone();
+        let state = AppState::new(
+            Arc::new(Mutex::new(lib)),
+            storage,
+            "test".into(),
+            config,
+            root.join("config.json"),
+        )
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer test"),
+        );
+        let (status, detail) = recognize_asset(
+            State(state.clone()),
+            headers,
+            Path(asset.id.clone()),
+            Json(RecognitionRequest {
+                batch_id: "batch".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let body: Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(body["retry_after_secs"], 18);
+        assert!(!detail.contains("billing"));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(!lock(&state.lib).can_undo());
+        assert!(retryable_agent_error(&anyhow::anyhow!(
+            "client error (Connect): tls handshake eof"
+        )));
+        assert!(!retryable_agent_error(&anyhow::anyhow!(
+            "invalid certificate"
+        )));
         agent.abort();
         drop(state);
         std::fs::remove_dir_all(root).unwrap();

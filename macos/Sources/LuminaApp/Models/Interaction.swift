@@ -7,6 +7,7 @@ struct LibraryActivity: Identifiable {
     let failures: [String]
     let keep: Bool
     let assetID: String?
+    let retryIDs: Set<String>
 }
 
 // Drafts live only in the current library session. A late response must

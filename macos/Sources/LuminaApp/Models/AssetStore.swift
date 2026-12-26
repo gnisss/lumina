@@ -448,7 +448,8 @@ final class AssetStore {
     var colorFilterHex: String? { didSet { cachedResults = nil } }
     private(set) var isTagging = false
     var taggingMessage: String?
-    private(set) var failedTagIDs: [String] = []
+    private(set) var failedTagIDs: Set<String> = []
+    var stopTagging = false
     var agentButtonTitle: String {
         selectedAssetIDs.count > 1 ? "Agent 建议（\(selectedAssetIDs.count) 项）" : "Agent 建议"
     }
@@ -478,8 +479,9 @@ final class AssetStore {
         colorFilterHex = nil
     }
 
-    func report(_ message: String, errors: [String] = [], keep: Bool = false, assetID: String? = nil) {
-        let event = LibraryActivity(message: message, failures: errors, keep: keep, assetID: assetID)
+    func report(_ message: String, errors: [String] = [], keep: Bool = false, assetID: String? = nil,
+                retryIDs: Set<String> = []) {
+        let event = LibraryActivity(message: message, failures: errors, keep: keep, assetID: assetID, retryIDs: retryIDs)
         activity.insert(event, at: 0)
         if activity.count > 20 { activity.removeLast() }
         statusBanner = message
@@ -891,6 +893,7 @@ final class AssetStore {
             next.append(contentsOf: pending)
             guard next.count == health.totalAssets else { await connectAndReload(); return }
             clearPreviews(deleted)
+            forgetTagRetries(deleted)
             assets = next
             if let previewAssetID, deleted.contains(previewAssetID) { self.previewAssetID = nil }
         }
@@ -1077,9 +1080,11 @@ final class AssetStore {
         let health = result.health
         verifiedRoot = health.libraryRoot
         let root = remote.map { "\($0.id)@\($0.address)/\(health.libraryRoot)" } ?? health.libraryRoot
-        if libraryRoot == root {
+        let switched = libraryRoot != root
+        if !switched {
             let removed = Set(assets.map(\.id)).subtracting(result.items.map(\.id))
             clearPreviews(removed)
+            forgetTagRetries(removed)
             if let previewAssetID, removed.contains(previewAssetID) { self.previewAssetID = nil }
         } else {
             dragPrefix = "lumina-assets:\(UUID().uuidString):"
@@ -1113,6 +1118,15 @@ final class AssetStore {
         isConnected = true
         publishCollector()
         statusBanner = "已连接\(connectionName) · 共 \(assets.count) 条素材"
+        if switched {
+            do {
+                let saved = try AgentRetries(root: root).load()
+                failedTagIDs = saved.filter { asset($0) != nil }
+                if !failedTagIDs.isEmpty {
+                    report("Agent 建议 · 上次有 \(failedTagIDs.count) 项未完成", retryIDs: failedTagIDs)
+                }
+            } catch { report("上次的重试清单读取失败", keep: true) }
+        }
     }
 
     func loadThumbnail(for asset: InspirationAsset) async -> NSImage? {
@@ -1403,101 +1417,122 @@ final class AssetStore {
         if let anchor = lastClickedAssetID, order[anchor] == nil { lastClickedAssetID = selectedAssetID }
     }
 
+    private func saveTagRetries() {
+        guard let libraryRoot else { return }
+        do { try AgentRetries(root: libraryRoot).save(failedTagIDs) }
+        catch { report("待重试清单未能保存，退出前请先重试", keep: true) }
+    }
+
+    func retryTagging(_ requested: Set<String>) {
+        let ids = requested.intersection(failedTagIDs)
+        guard !ids.isEmpty, !isTagging else { return }
+        requestAgentTagging(ids: Array(ids))
+    }
+
     func requestAgentTagging(ids: [String]? = nil) {
         guard !isTagging else { return }
-        guard isConnected, let client else {
+        guard isConnected, let client, let root = libraryRoot, let verifiedRoot else {
             report("请先连接素材库并配置 Agent 模型", keep: true)
             return
         }
-        // Snapshot the selection before any result can change a filter or sort order.
         let chosen = ids.map(Set.init) ?? selectedAssetIDs
-        typealias Item = (id: String, filename: String, video: Bool)
-        let items: [Item] = assets(matching: chosen).map { ($0.id, $0.filename, $0.kind == .video) }
+        let items = assets(matching: chosen).map {
+            AgentBatch.Item(id: $0.id, filename: $0.filename, video: $0.kind == .video)
+        }
         guard !items.isEmpty else { return }
-        let root = libraryRoot
+        let destination = AgentRetries.key(verifiedRoot)
         let previous = editTask
         let batch = UUID().uuidString
         isTagging = true
+        stopTagging = false
         taggingProgress = 0
-        failedTagIDs = []
+        if notice?.retryIDs.isEmpty == false { notice = nil }
         taggingMessage = "正在识别 0/\(items.count)"
         Task { @MainActor [self] in
-            defer { isTagging = false; taggingProgress = nil; taggingMessage = nil }
+            defer { isTagging = false; stopTagging = false; taggingProgress = nil; taggingMessage = nil }
             await previous?.value
-            guard root == libraryRoot, isConnected else { taggingMessage = nil; return }
             var completed = 0, changed = 0
             var errors: [String] = []
-            var queue = items.makeIterator()
-            typealias Response = (String, String, Result<LuminaClient.Recognition, Error>)
+            var remaining = Set(items.map(\.id))
+            var queue = AgentBatch(items)
+            typealias Response = (AgentBatch.Item, Result<LuminaClient.Recognition, Error>)
             await withTaskGroup(of: Response.self) { group in
-                func schedule(_ item: Item) {
-                    group.addTask {
-                        var attempt = 0
-                        while true {
-                            do {
-                                let result = try await client.recognize(assetID: item.id, batchID: batch, video: item.video)
-                                return (item.id, item.filename, .success(result))
-                            } catch {
-                                guard !item.video, !Task.isCancelled, attempt < 2, Self.isRetryableAgentError(error) else {
-                                    return (item.id, item.filename, .failure(error))
+                var running = 0
+                while running > 0 || !queue.waiting.isEmpty {
+                    guard root == libraryRoot else { group.cancelAll(); return }
+                    let stopped = stopTagging || !isConnected || queue.pausedReason != nil
+                    while !stopped, running < queue.concurrency, let item = queue.take(at: .now) {
+                        running += 1
+                        group.addTask {
+                            var attempts = 0
+                            while true {
+                                do {
+                                    try Task.checkCancellation()
+                                    let result = try await client.recognize(assetID: item.id, batchID: batch,
+                                                                            video: item.video, library: destination)
+                                    return (item, .success(result))
+                                } catch {
+                                    guard !item.video, attempts < 2, !Task.isCancelled,
+                                          AgentBatch.retryTransport(error) else { return (item, .failure(error)) }
+                                    attempts += 1
+                                    try? await Task.sleep(for: .seconds(attempts * 2))
                                 }
-                                attempt += 1
-                                // Model retries belong to the backend. Retry transport failures only.
-                                try? await Task.sleep(for: .seconds(Double(attempt * 2)))
                             }
                         }
                     }
-                }
-                for _ in 0..<2 {
-                    if let item = queue.next() { schedule(item) }
-                }
-                for await (id, filename, result) in group {
-                    guard root == libraryRoot, isConnected else {
-                        group.cancelAll()
-                        return
+                    if running == 0 {
+                        if stopped { break }
+                        let now = ContinuousClock.now
+                        let delay = now.duration(to: queue.earliestStart)
+                        if delay > .zero {
+                            let seconds = delay.components.seconds + 1
+                            let reason = now < queue.resumeAt ? "模型限流" : "控制请求频率"
+                            taggingMessage = "\(reason) · \(seconds) 秒后继续 · 已处理 \(completed)/\(items.count)"
+                            try? await Task.sleep(for: min(delay, .seconds(1)))
+                        }
+                        continue
                     }
-                    completed += 1
+                    taggingMessage = stopTagging ? "正在等待已提交的 \(running) 项完成"
+                        : "正在识别 \(completed)/\(items.count) · 已写入 \(changed) 项"
+                    guard let (item, result) = await group.next(), root == libraryRoot else { return }
+                    running -= 1
                     switch result {
                     case .success(let response):
                         if response.changed { changed += 1 }
-                        let item = InspirationAsset(server: response.asset, libraryRoot: remote == nil ? root : nil)
-                        if let current = asset(id), item.id == id,
-                           item.modifiedAt >= current.modifiedAt {
-                            replaceAsset(item)
+                        remaining.remove(item.id)
+                        if failedTagIDs.remove(item.id) != nil { saveTagRetries() }
+                        let updated = InspirationAsset(server: response.asset, libraryRoot: remote == nil ? root : nil)
+                        if let current = asset(item.id), updated.id == item.id, updated.modifiedAt >= current.modifiedAt {
+                            replaceAsset(updated)
                         }
                     case .failure(let error):
-                        failedTagIDs.append(id)
-                        errors.append("\(filename) · \(error.localizedDescription)")
+                        if let limit = AgentBatch.Limit.from(error) {
+                            queue.throttled(item, by: limit, at: .now)
+                            continue
+                        }
+                        errors.append("\(item.filename) · \(error.localizedDescription)")
+                        if asset(item.id) != nil, failedTagIDs.insert(item.id).inserted { saveTagRetries() }
                     }
+                    completed += 1
                     taggingProgress = Double(completed) / Double(items.count)
-                    taggingMessage = "正在识别 \(completed)/\(items.count) · 已写入 \(changed) 项"
-                    if let item = queue.next() { schedule(item) }
                 }
             }
             guard root == libraryRoot else { return }
-            guard isConnected else { report("连接中断，重新连接后请核对已写入的素材", keep: true); return }
-            var message = "已更新 \(changed) 项"
-            let unchanged = completed - changed - failedTagIDs.count
+            remaining = remaining.filter { asset($0) != nil }
+            failedTagIDs.formUnion(remaining)
+            saveTagRetries()
+            var message = "Agent 建议 · 已更新 \(changed) 项"
+            let unchanged = completed - changed - errors.count
             if unchanged > 0 { message += " · 无变化 \(unchanged) 项" }
-            if let firstError = errors.first { message += " · 失败 \(failedTagIDs.count) 项 · \(firstError)" }
-            else if changed > 0 { message += " · ⌘⌥Z 撤销" }
-            report("Agent · " + message, errors: errors)
-        }
-    }
-
-    nonisolated private static func isRetryableAgentError(_ error: Error) -> Bool {
-        if let clientError = error as? LuminaClient.ClientError,
-           case .badStatus(let code, let detail) = clientError {
-            let lower = detail.lowercased()
-            if code == 503 || lower.contains("quota") || lower.contains("billing") || lower.contains("exceeded") {
-                return false
+            if !errors.isEmpty { message += " · 失败 \(errors.count) 项" }
+            if !queue.waiting.isEmpty {
+                let reason = queue.pausedReason ?? (isConnected ? "已停止" : "连接中断")
+                message += " · \(reason)，\(queue.waiting.count) 项未完成"
+                errors += queue.waiting.map { "\($0.filename) · \(reason)" }
             }
-            return code == 0 || code == 408 || code == 425 || code == 429 || (500...599).contains(code)
+            if remaining.isEmpty && changed > 0 { message += " · ⌘⌥Z 撤销" }
+            report(message, errors: errors, retryIDs: remaining)
         }
-        if let urlError = error as? URLError {
-            return [.timedOut, .cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet].contains(urlError.code)
-        }
-        return false
     }
 
     func toggleFavorite(_ asset: InspirationAsset) {
@@ -1816,8 +1851,13 @@ final class AssetStore {
         migrateAssets([id])
     }
 
+    private func forgetTagRetries(_ deleted: Set<String>) {
+        guard !failedTagIDs.isDisjoint(with: deleted) else { return }
+        failedTagIDs.subtract(deleted)
+        saveTagRetries()
+    }
+
     func clearPreviews(_ ids: Set<String>) {
-        failedTagIDs.removeAll { ids.contains($0) }
         for id in ids {
             drafts.remove(id)
             thumbnailTasks.removeValue(forKey: id)?.cancel()
@@ -1829,6 +1869,7 @@ final class AssetStore {
 
     private func removeFromList(_ ids: Set<String>) {
         clearPreviews(ids)
+        forgetTagRetries(ids)
         assets.removeAll { ids.contains($0.id) }
         if let previewAssetID, ids.contains(previewAssetID) { self.previewAssetID = nil }
         reconcileSelection(selectFirst: true)

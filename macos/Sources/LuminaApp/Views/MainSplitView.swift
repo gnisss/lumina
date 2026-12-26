@@ -8,6 +8,7 @@ struct MainSplitView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var sidebar = true
     @State private var details = false
+    @State private var clicks = DetailClicks()
     @AppStorage("lumina.appearance.library") private var theme = "system"
     @AppStorage("lumina.appearance.review") private var reviewTheme = "dark"
     @Namespace private var hero
@@ -59,8 +60,16 @@ struct MainSplitView: View {
                         .zIndex(100)
                 }
             }
+            .overlay(alignment: .bottom) {
+                FloatingActivity()
+                    .background(DetailClickRegion(.notice))
+                    .padding(.bottom, store.previewAssetID != nil ? 102 : store.selectedAssetIDs.count > 1 ? 76 : 22)
+            }
             .animation(reduceMotion ? nil : .spring(duration: 0.42, bounce: 0.055), value: store.previewAssetID != nil)
         }
+        .environment(\.detailClicks, clicks)
+        .onAppear { clicks.observe($details, store: store) }
+        .onDisappear { clicks.stop() }
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 Color.clear.frame(width: 1, height: 36).allowsHitTesting(false).accessibilityHidden(true)
@@ -129,6 +138,7 @@ struct MainSplitView: View {
 private struct AssetGridCanvasView: View {
     @Environment(AssetStore.self) private var store
     @Binding var details: Bool
+    @Environment(\.detailClicks) private var clicks
     let hero: Namespace.ID
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isDropTargeted = false
@@ -322,6 +332,7 @@ private struct AssetGridCanvasView: View {
                             .overlay(alignment: .topTrailing) { closeButton }
                             .frame(width: 318, height: max(1, min(488, proxy.size.height - 24)))
                             .glassEffect(.regular, in: .rect(cornerRadius: 26))
+                            .background(DetailClickRegion(.panel(AnyShape(RoundedRectangle(cornerRadius: 26)))))
                             .shadow(color: .black.opacity(0.2), radius: 22, y: 10)
                             .padding(12).frame(maxWidth: .infinity, alignment: .trailing)
                     } else if let anchor, let asset = store.selectedAsset {
@@ -392,7 +403,7 @@ private struct AssetGridCanvasView: View {
                 store.previewAssetID = id
             case .second(.second):
                 store.selectAsset(id)
-                details = true
+                details = clicks?.dismissedID != id
             }
         }
     }

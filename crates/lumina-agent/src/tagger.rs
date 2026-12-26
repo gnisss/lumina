@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
+mod limits;
 mod video;
+pub use limits::RateLimit;
 
 const MAX_TAGS: usize = 8;
 
@@ -558,6 +560,9 @@ async fn send_request(
         .map_err(reqwest::Error::without_url)
         .context("无法连接模型接口")?;
     let status = resp.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(RateLimit::read(resp).await.into());
+    }
     if !status.is_success() {
         if video {
             // Some gateways echo the request, including the full data URL, on error.
@@ -613,9 +618,16 @@ pub async fn propose_tags_for_asset(
                 "type": "image_url", "image_url": {"url": format!("data:{mime};base64,{b64}")}
             }),
         };
-        let client = http_client(config.timeout_secs.max(5))?;
-        let request = client
+        // Keep TLS connections alive across assets, with a per-request timeout.
+        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        if CLIENT.get().is_none() {
+            let _ = CLIENT.set(http_client(default_timeout_secs())?);
+        }
+        let request = CLIENT
+            .get()
+            .context("无法初始化模型连接")?
             .post(config.chat_endpoint())
+            .timeout(Duration::from_secs(config.timeout_secs.max(5)))
             .json(&request_body(config, &prompt, media));
         send_request(config, request, false).await?
     };

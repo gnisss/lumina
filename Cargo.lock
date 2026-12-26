@@ -1162,7 +1162,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lumina-agent"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1171,6 +1171,7 @@ dependencies = [
  "futures-util",
  "http-body",
  "http-body-util",
+ "httpdate",
  "lumina-core",
  "reqwest",
  "serde",
@@ -1181,7 +1182,7 @@ dependencies = [
 
 [[package]]
 name = "lumina-core"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1194,7 +1195,7 @@ dependencies = [
 
 [[package]]
 name = "lumina-ffi"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "lumina-agent",
  "lumina-core",
@@ -1207,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "lumina-media"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "anyhow",
  "image",
@@ -1218,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "lumina-server"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "anyhow",
  "axum",

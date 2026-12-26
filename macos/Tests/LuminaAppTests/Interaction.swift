@@ -63,3 +63,53 @@ import Testing
     let facets = AssetFacets([item], customFolders: [])
     #expect(facets.favorites == 1 && facets.untagged == 1 && facets.folders.isEmpty)
 }
+
+@Test func throttlingStopsTheWholeQueueAndResumesOneRequestAtATime() throws {
+    var queue = AgentBatch(["a", "b", "c"].map { .init(id: $0, filename: $0, video: false) })
+    let now = ContinuousClock.now
+    let aValue = queue.take(at: now)
+    let a = try #require(aValue)
+    let bValue = queue.take(at: now)
+    let b = try #require(bValue)
+    let limit = try #require(AgentBatch.Limit.from(LuminaClient.ClientError.badStatus(
+        429, #"{"retry_after_secs":8,"requests_per_minute":15,"message":"稍后重试"}"#)))
+    queue.throttled(a, by: limit, at: now)
+    queue.throttled(b, by: limit, at: now + .seconds(1))
+    #expect(queue.concurrency == 1)
+    #expect(queue.take(at: now + .seconds(9)) == nil)
+    let retryValue = queue.take(at: now + .seconds(10))
+    let retry = try #require(retryValue)
+    #expect(retry.id == "b")
+    #expect(queue.take(at: now + .seconds(12)) == nil)
+    #expect(queue.take(at: now + .seconds(15))?.id == "a")
+    #expect(queue.take(at: now + .seconds(20))?.id == "c")
+    #expect(queue.waiting.isEmpty)
+}
+
+@Test func exhaustedQuotaRetainsUnsentItemsAndNeverReplaysVideoAutomatically() throws {
+    let hard = try #require(AgentBatch.Limit.from(LuminaClient.ClientError.badStatus(
+        429, #"{"retry_after_secs":null,"message":"额度不足"}"#)))
+    for video in [true, false] {
+        var queue = AgentBatch([.init(id: "first", filename: "a", video: video),
+                                .init(id: "next", filename: "b", video: false)])
+        let itemValue = queue.take(at: .now)
+        let item = try #require(itemValue)
+        queue.throttled(item, by: video ? .init(retry_after_secs: 3, requests_per_minute: 10, message: "限流") : hard, at: .now)
+        #expect(queue.take(at: .now + .seconds(900)) == nil)
+        #expect(queue.waiting.map(\.id) == ["next", "first"])
+    }
+}
+
+@Test func retryRecordsAreIsolatedAndRemoveSuccessesAcrossLaunches() throws {
+    let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let records = AgentRetries(root: "library-a", directory: dir)
+    let other = AgentRetries(root: "library-b", directory: dir)
+    try records.save(["a", "b"])
+    try other.save(["b", "c"])
+    try records.save(try records.load().subtracting(["a"]))
+    #expect(try AgentRetries(root: "library-a", directory: dir).load() == ["b"])
+    try records.save([])
+    #expect(try records.load().isEmpty)
+    #expect(try other.load() == ["b", "c"])
+}

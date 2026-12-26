@@ -3,8 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Lumina"
-VERSION="0.2.12"
-BUILD_NUM="26"
+VERSION="0.2.13"
+BUILD_NUM="27"
 BUNDLE_ID="com.lumina.app"
 DIST_DIR="${LUMINA_DIST_DIR:-$ROOT_DIR/dist}"
 APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"

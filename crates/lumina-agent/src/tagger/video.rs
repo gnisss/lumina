@@ -161,6 +161,9 @@ async fn files_request(request: RequestBuilder) -> Result<reqwest::Response> {
         .await
         .map_err(reqwest::Error::without_url)
         .context("无法连接 Gemini 视频文件接口")?;
+    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(super::RateLimit::read(response).await.into());
+    }
     if !response.status().is_success() {
         bail!("Gemini 视频文件请求失败（HTTP {}）", response.status());
     }

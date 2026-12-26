@@ -12,6 +12,7 @@ bytes = "1"
 chrono.workspace = true
 futures-util = { version = "0.3", default-features = false }
 http-body = "1"
+httpdate = "1"
 http-body-util = "0.1"
 reqwest.workspace = true
 serde.workspace = true

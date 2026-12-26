@@ -191,7 +191,7 @@ impl LuminaLibrary {
             return Ok(());
         };
         if self.change_cursor < 28
-            || self.change_cursor % 28 != 0
+            || !self.change_cursor.is_multiple_of(28)
             || self.change_cursor != self.source_signature.changes_size
         {
             return self.index.set_checkpoint(None);

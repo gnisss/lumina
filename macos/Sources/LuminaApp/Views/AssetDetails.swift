@@ -94,6 +94,7 @@ struct FloatingDetails: View {
                             .shadow(color: .black.opacity(0.24), radius: 23, y: 11)
                     }
                     .contentShape(shape)
+                    .background(DetailClickRegion(.panel(AnyShape(shape))))
                     .position(x: placement.frame.midX, y: placement.frame.midY)
                     .transition(reduceMotion ? .identity : .scale(scale: 0.9, anchor: anchor).combined(with: .opacity))
             }
@@ -500,5 +501,69 @@ private struct FlowTagsView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Observe mouse-down without putting a hit-testing layer over the grid. The
+/// original click still reaches the search field, sidebar, card or toolbar.
+@MainActor
+final class DetailClicks {
+    weak var panel: NSView?
+    weak var toggle: NSView?
+    weak var notice: NSView?
+    var panelShape: AnyShape?
+    private var monitor: Any?
+    private(set) var dismissedID: String?
+
+    func observe(_ shown: Binding<Bool>, store: AssetStore) {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) {
+            [weak self, weak store] event in
+            guard let self, let window = self.toggle?.window, event.window === window else { return event }
+            self.dismissedID = nil
+            guard shown.wrappedValue else { return event }
+            @MainActor func contains(_ view: NSView?, shape: AnyShape? = nil) -> Bool {
+                guard let view, view.window === window else { return false }
+                let point = view.convert(event.locationInWindow, from: nil)
+                return shape?.path(in: view.bounds).contains(point) ?? view.bounds.contains(point)
+            }
+            if event.type == .leftMouseDown, contains(self.toggle) { return event }
+            if contains(self.panel, shape: self.panelShape), !contains(self.notice) { return event }
+            self.dismissedID = store?.selectedAssetID
+            shown.wrappedValue = false
+            return event
+        }
+    }
+
+    func stop() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var detailClicks: DetailClicks? = nil
+}
+
+struct DetailClickRegion: NSViewRepresentable {
+    enum Role { case panel(AnyShape), toggle, notice }
+    @Environment(\.detailClicks) private var clicks
+    let role: Role
+    init(_ role: Role) { self.role = role }
+
+    final class Marker: NSView {
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> Marker { Marker() }
+    func updateNSView(_ view: Marker, context: Context) {
+        switch role {
+        case .panel(let shape):
+            clicks?.panel = view
+            clicks?.panelShape = shape
+        case .toggle: clicks?.toggle = view
+        case .notice: clicks?.notice = view
+        }
     }
 }

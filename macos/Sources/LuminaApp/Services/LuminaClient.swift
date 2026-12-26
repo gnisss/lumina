@@ -461,9 +461,9 @@ struct LuminaClient: Sendable {
         try validate(response: response, data: data)
     }
 
-    func recognize(assetID: String, batchID: String, video: Bool = false) async throws -> Recognition {
+    func recognize(assetID: String, batchID: String, video: Bool, library: String) async throws -> Recognition {
         try await request(path: "api/v1/assets/\(assetID)/agent-tag", method: "POST",
-                          body: JSONEncoder().encode(["batch_id": batchID]), timeout: video ? 1800 : nil)
+                          body: JSONEncoder().encode(["batch_id": batchID]), timeout: video ? 1800 : 620, library: library)
     }
 
     func undoLast() async throws -> String? {
@@ -552,7 +552,6 @@ struct LuminaClient: Sendable {
         case let route where route.hasSuffix("/migrate"): 600
         case let route where route.hasSuffix("/file") || route.hasSuffix("/thumbnail"): 120
         case "api/v1/agent/models": 25
-        case let route where route.hasSuffix("/agent-tag"): 400
         default: 15
         }
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)

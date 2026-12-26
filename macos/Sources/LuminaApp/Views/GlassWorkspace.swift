@@ -119,6 +119,12 @@ struct WorkspaceHeader: View {
                     GlassIcon(name: store.hasRunningTask ? "clock.arrow.circlepath" : "checklist", label: "任务与操作") {
                         store.showActivity.toggle()
                     }
+                    .overlay(alignment: .topTrailing) {
+                        if !store.isTagging && !store.failedTagIDs.isEmpty {
+                            Circle().fill(.orange).frame(width: 8, height: 8)
+                                .padding(3).allowsHitTesting(false)
+                        }
+                    }
                     .popover(isPresented: $store.showActivity, arrowEdge: .bottom) { ActivityPanel() }
                 }.glassGroup()
             }
@@ -157,7 +163,9 @@ struct WorkspaceHeader: View {
                         store.selectAsset(first.id)
                     }
                     details.toggle()
-                }.disabled(!review && store.filteredAssets.isEmpty)
+                }
+                .background { if !review { DetailClickRegion(.toggle) } }
+                .disabled(!review && store.filteredAssets.isEmpty)
             }.glassGroup()
             LibrarySearchField(query: $store.searchQuery, inReview: review)
                 .frame(minWidth: 118, idealWidth: 215, maxWidth: 243)

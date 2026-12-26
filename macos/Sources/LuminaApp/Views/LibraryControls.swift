@@ -34,31 +34,102 @@ struct LibraryControls: View {
                 .buttonStyle(.borderless).font(.callout).lineLimit(1)
                 .padding(.horizontal, 14).padding(.bottom, 9)
             }
+        }
+    }
+}
+
+struct FloatingActivity: View {
+    @Environment(AssetStore.self) private var store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(spacing: 8) {
             if store.hasRunningTask {
-                ActivityProgress().padding(.horizontal, 16).padding(.bottom, 10)
-            } else if let event = store.notice {
-                HStack(spacing: 8) {
-                    Image(systemName: event.failures.isEmpty ? "info.circle" : "exclamationmark.triangle")
-                        .foregroundStyle(event.failures.isEmpty ? Color.secondary : Color.orange)
-                    Text(event.message).lineLimit(2).help(event.message)
-                    Spacer(minLength: 0)
-                    if !event.failures.isEmpty {
-                        Button("详情") { store.showActivity = true }
-                    } else if let id = event.assetID, store.asset(id) != nil {
-                        Button("查看素材") { store.reveal(id) }
-                    }
-                    Button { store.notice = nil } label: { Image(systemName: "xmark") }
-                        .accessibilityLabel("关闭操作结果")
-                }
-                .font(.callout).buttonStyle(.borderless)
-                .padding(.horizontal, 16).padding(.bottom, 10)
-                .task(id: event.id) {
-                    guard !event.keep, event.failures.isEmpty else { return }
-                    do { try await Task.sleep(for: .seconds(5)) } catch { return }
-                    if store.notice?.id == event.id { store.notice = nil }
-                }
+                ActivityProgress()
+                    .frame(width: 422)
+                    .activityGlass()
+                    .transition(.opacity)
+            }
+            if let event = store.notice {
+                ActivityNotice(event: event)
+                    .id(event.id)
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: store.notice?.id)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: store.hasRunningTask)
+    }
+}
+
+private extension View {
+    func activityGlass() -> some View {
+        padding(.horizontal, 16).padding(.vertical, 12)
+            .background(.regularMaterial, in: .rect(cornerRadius: 22))
+            .glassEffect(.regular, in: .rect(cornerRadius: 22))
+            .shadow(color: .black.opacity(0.14), radius: 16, y: 6)
+    }
+}
+
+private struct ActivityNotice: View {
+    @Environment(AssetStore.self) private var store
+    @State private var showDetails = false
+    let event: LibraryActivity
+
+    var body: some View {
+        let pending = event.retryIDs.intersection(store.failedTagIDs)
+        let warning = !event.failures.isEmpty || !pending.isEmpty
+        HStack(spacing: 12) {
+            Image(systemName: warning ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                .foregroundStyle(warning ? Color.orange : Color.accentColor)
+                .font(.system(size: 17))
+            VStack(alignment: .leading, spacing: 7) {
+                Text(event.message).lineLimit(3).help(event.message)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !pending.isEmpty || !event.failures.isEmpty {
+                    HStack(spacing: 12) {
+                        if !pending.isEmpty {
+                            RetryTagsButton(ids: pending)
+                        }
+                        if !event.failures.isEmpty {
+                            Button("失败明细") { showDetails = true }
+                                .popover(isPresented: $showDetails, arrowEdge: .top) {
+                                    ActivityPanel()
+                                }
+                        }
+                    }
+                } else if let id = event.assetID, store.asset(id) != nil {
+                    Button("查看素材") { store.reveal(id) }
+                }
+            }.frame(maxWidth: 420, alignment: .leading)
+            Button { store.notice = nil } label: {
+                Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+                    .frame(width: 24, height: 24).background(.primary.opacity(0.07), in: Circle())
+            }
+            .buttonStyle(.plain).accessibilityLabel("关闭操作结果")
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .font(.callout).buttonStyle(.borderless).activityGlass()
+        .task(id: event.id) {
+            guard !event.keep, !warning else { return }
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            if store.notice?.id == event.id { store.notice = nil }
+        }
+    }
+}
+
+private struct RetryTagsButton: View {
+    @Environment(AssetStore.self) private var store
+    let ids: Set<String>
+
+    var body: some View {
+        Button {
+            store.retryTagging(ids)
+        } label: {
+            Label("重试失败项（\(ids.count)）", systemImage: "arrow.clockwise")
+        }
+        .buttonStyle(.borderedProminent).controlSize(.small)
+        .help("只处理仍未完成的素材，跳过已成功和无变化的素材")
+        .disabled(store.isTagging || !store.isConnected)
     }
 }
 
@@ -121,7 +192,14 @@ private struct ActivityProgress: View {
                 }
             }
             if let value = store.migrationProgress { row(store.migrationLabel ?? "正在迁移", value) }
-            if let value = store.taggingProgress { row(store.taggingMessage ?? "正在识别", value) }
+            if let value = store.taggingProgress {
+                HStack {
+                    row(store.taggingMessage ?? "正在识别", value)
+                    Button(store.stopTagging ? "停止中" : "停止") { store.stopTagging = true }
+                        .disabled(store.stopTagging)
+                        .help("已提交的请求继续完成，剩余素材保留在重试清单")
+                }
+            }
             if store.isRefreshing {
                 HStack { ProgressView().controlSize(.small); Text("正在刷新素材库"); Spacer() }
             }
@@ -153,9 +231,7 @@ struct ActivityPanel: View {
             }
             if store.hasRunningTask { ActivityProgress() }
             if !store.failedTagIDs.isEmpty && !store.isTagging {
-                Button("重试上次识别失败的 \(store.failedTagIDs.count) 项") {
-                    store.requestAgentTagging(ids: store.failedTagIDs)
-                }
+                RetryTagsButton(ids: store.failedTagIDs)
             }
             if store.activity.isEmpty {
                 Text(store.hasRunningTask ? "任务完成后可在这里查看结果" : "当前素材库暂无操作记录")
@@ -173,6 +249,10 @@ struct ActivityPanel: View {
                                 }
                             }
                             Text(event.message).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            let pending = event.retryIDs.intersection(store.failedTagIDs)
+                            if !pending.isEmpty, pending != store.failedTagIDs {
+                                RetryTagsButton(ids: pending)
+                            }
                             if !event.failures.isEmpty {
                                 DisclosureGroup("失败明细（\(event.failures.count)）") {
                                     ForEach(event.failures.indices, id: \.self) { index in
