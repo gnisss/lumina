@@ -1,0 +1,20 @@
+These standalone programs are invoked via their command-line interfaces.
+Their own licenses apply, independently of the Lumina freeware agreement.
+
+FFmpeg and FFprobe 9.1, FFmpeg developers, LGPL-2.1-or-later.
+Built from unmodified source without GPL or nonfree options.
+See COPYING.LGPLv2.1 and FFmpeg.license.txt. Download ffmpeg-9.1.tar.xz
+and build-ffmpeg.sh together from the corresponding Lumina release.
+Upstream: https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+
+yt-dlp 2026.12.12, yt-dlp contributors. The upstream macOS executable
+includes GPL-licensed components and is distributed under GPL-3.0-or-later.
+See COPYING.GPLv3 and yt-dlp.license.txt (the latter covers the core only).
+Source archive: yt-dlp-2026.12.12.tar.gz in the same Lumina release.
+Build instructions, dependencies and packaging configuration:
+https://github.com/yt-dlp/yt-dlp/tree/2026.12.12
+
+Deno 2.9.10, Deno contributors, MIT. See denoland.license.txt.
+https://github.com/denoland/deno/tree/v2.9.10
+
+Lumina releases: https://github.com/gnisss/lumina/releases
