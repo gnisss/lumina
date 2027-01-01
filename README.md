@@ -10,7 +10,7 @@
 
 在 Mac 上收藏图片和视频，通过 MCP 让 Codex、Cursor、Antigravity 和 Claude 直接查阅你的设计参考。
 
-[下载安装包](https://github.com/gnisss/lumina/releases/latest) · [产品演示](#-为-ai-参考库打造的完整工作流) · [团队共享](#与团队共享文件夹) · [接入 AI 编程软件](#-一分钟接入-ai-编程软件mcp) · [安装说明](#安装说明) · [问题反馈](https://github.com/gnisss/lumina/issues)
+[下载安装包](https://github.com/gnisss/lumina/releases) · [产品演示](#-为-ai-参考库打造的完整工作流) · [团队共享](#与团队共享文件夹) · [接入 AI 编程软件](#-一分钟接入-ai-编程软件mcp) · [安装说明](#安装说明) · [问题反馈](https://github.com/gnisss/lumina/issues)
 
 </div>
 
@@ -18,7 +18,7 @@
 
 ## 安装说明
 
-从 [Releases](https://github.com/gnisss/lumina/releases/latest) 选择所需的附件。
+在 [Releases](https://github.com/gnisss/lumina/releases) 的最新正式版下展开 **Assets**，选择所需的附件。旧版安装包已归档。如果页面尚未列出正式版，请等待新版上线。已安装的 Lumina 可以继续使用，无需卸载。
 
 | 设备 | 下载文件 | 安装方法 |
 | --- | --- | --- |
